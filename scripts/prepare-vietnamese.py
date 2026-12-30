@@ -54,8 +54,15 @@ def cohere_weights(script, src, stage):
     reader = GGUFReader(str(stage), mode="r+")
     targets = {t.name: t for t in reader.tensors}
     with safe_open(str(src / "model.safetensors"), framework="pt") as weights:
+        names = set(weights.keys())
         for name, dst, transform, shape in mapping:
-            tensor = weights.get_tensor(name)
+            candidates = [n for n in names if n == name or n.endswith("." + name)]
+            if len(candidates) != 1:
+                import re
+                keys = sorted({re.sub(r"[.]\d+[.]", ".N.", n) for n in names})
+                print("Checkpoint keys", keys[:120], flush=True)
+                raise ValueError(f"Missing or ambiguous tensor {name}")
+            tensor = weights.get_tensor(candidates[0])
             if tuple(tensor.shape) != shape:
                 raise ValueError(f"Unexpected shape for {name}")
             values = tensor.float().numpy()
@@ -89,7 +96,7 @@ def prepare(key, out):
              "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.json",
              "chat_template.jinja", "special_tokens_map.json", "added_tokens.json", "alignment_tokenizer/tokenizer.json"}
     out.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+    with tempfile.TemporaryDirectory(dir=out.parent, ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
         src = root / "weights"
         src.mkdir()

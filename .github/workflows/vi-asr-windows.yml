@@ -21,5 +21,36 @@ jobs:
           persist-credentials: false
       - name: Prepare converter
         run: python -m pip install uv
-      - name: Verify offline model conversion
+      - name: Convert pinned model
         run: uv run --no-config --python 3.12 --script scripts/prepare-vietnamese.py ${{ matrix.model }} test.gguf
+      - name: Load the GGUF with the Windows speech runtime and decode with the Vietnamese language tag
+        shell: pwsh
+        run: |
+          $wheel = (Select-String -Path crates/buadive-app/src/install.rs -Pattern 'https://files.pythonhosted.org/[^"]+win_amd64.whl' | Select-Object -First 1).Matches[0].Value
+          Invoke-WebRequest $wheel -OutFile speech.zip
+          if ((Get-FileHash speech.zip).Hash -ne '962831b15077339d2b2fbf3a70d8ade163e67941577f5ffbee3797e5a7d20d4f') { throw 'Unexpected speech runtime' }
+          Expand-Archive speech.zip -DestinationPath runtime
+          @'
+          import ctypes as c, os, pathlib
+          dll = next(pathlib.Path('runtime').resolve().rglob('transcribe.dll'))
+          handle = os.add_dll_directory(str(dll.parent))
+          lib = c.CDLL(str(dll))
+          lib.transcribe_init_backends(bytes(dll.parent))
+          model, session, params = (c.create_string_buffer(512) for _ in range(3))
+          lib.transcribe_model_load_params_init(model)
+          lib.transcribe_session_params_init(session)
+          lib.transcribe_run_params_init(params)
+          c.c_int.from_buffer(model, 8).value = 1
+          c.c_int.from_buffer(session, 8).value = 2
+          lang = c.create_string_buffer(b'vi')
+          c.c_void_p.from_buffer(params, 32).value = c.addressof(lang)
+          ptr = c.c_void_p()
+          rc = lib.transcribe_open(b'test.gguf', model, session, c.byref(ptr))
+          if rc or not ptr.value: raise RuntimeError(f'open {rc}')
+          try:
+              pcm = (c.c_float * 16000)()
+              rc = lib.transcribe_run(ptr, pcm, len(pcm), params)
+              if rc: raise RuntimeError(f'decode {rc}')
+          finally:
+              lib.transcribe_close(ptr)
+          '@ | python -
