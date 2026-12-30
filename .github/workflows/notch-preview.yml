@@ -1,0 +1,45 @@
+name: Build Windows notch preview
+
+on:
+  push:
+    branches: [feat/notch-text-and-smart-position]
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/notch-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notch-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Build Windows installer
+        shell: pwsh
+        run: ./scripts/package.ps1
+      - name: Save installer checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -LiteralPath target/release/BUA-Dive-Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  BUA-Dive-Setup.exe" | Set-Content -LiteralPath target/release/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BUA-Dive-Windows-notch-preview-${{ github.sha }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            target/release/BUA-Dive-Setup.exe
+            target/release/SHA256SUMS.txt
