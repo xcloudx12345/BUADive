@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11,<3.13"
 # dependencies = [
-#   "torch>=2.6,<3", "numpy>=1.26,<3", "gguf>=0.17,<1", "safetensors>=0.5,<1",
+#   "torch>=2.6,<3", "numpy==2.2.6", "numba==0.61.2", "gguf>=0.17,<1", "safetensors>=0.5,<1",
 #   "transformers>=5.24,<6", "huggingface-hub>=1.5,<2", "librosa>=0.11,<1",
 #   "jinja2>=3.1,<4", "protobuf>=4.25", "sentencepiece>=0.2",
 # ]
