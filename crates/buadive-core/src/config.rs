@@ -724,6 +724,12 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
+    /// Windows: saved center X and top Y in physical virtual-desktop pixels.
+    #[serde(default)]
+    pub notch_position: Option<(i32, i32)>,
+    /// Windows: move the notch clear of the agent's next desktop action.
+    #[serde(default = "default_true")]
+    pub notch_auto_avoid: bool,
     /// Resolve pointing questions against the window under the physical cursor.
     #[serde(default = "default_true")]
     pub pointer_context: bool,
@@ -794,6 +800,8 @@ impl Default for AppConfig {
             floating_notch: false,
             bottom_notch: false,
             hide_notch: false,
+            notch_position: None,
+            notch_auto_avoid: true,
             pointer_context: true,
             answers_on_screen: false,
             close_to_tray: true,
@@ -1395,4 +1403,19 @@ pub fn is_excluded_app(excluded: &[String], process_name: &str, window_title: &s
         }
     }
     false
+}
+
+#[test]
+fn movable_notch_preferences_migrate_and_preserve_negative_coordinates() {
+    let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+    saved.as_object_mut().unwrap().remove("notch_position");
+    saved.as_object_mut().unwrap().remove("notch_auto_avoid");
+    let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+    assert_eq!(cfg.notch_position, None);
+    assert!(cfg.notch_auto_avoid);
+    cfg.notch_position = Some((-960, -1060));
+    cfg.notch_auto_avoid = false;
+    let restored: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+    assert_eq!(restored.notch_position, Some((-960, -1060)));
+    assert!(!restored.notch_auto_avoid);
 }

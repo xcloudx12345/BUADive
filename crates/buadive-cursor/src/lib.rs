@@ -7,6 +7,7 @@ pub mod cv_watch;
 pub mod input;
 pub mod lens;
 pub mod overlay;
+pub mod overlay_guard;
 #[cfg(windows)]
 mod panel;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

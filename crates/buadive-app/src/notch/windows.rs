@@ -1,7 +1,7 @@
 //! Win32 layered window, tray icon and hotkey behind the notch.
 use super::*;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, ScreenToClient, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
@@ -16,7 +16,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer,
+    DispatchMessageW, GetWindowRect, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer,
     LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetCursor, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
@@ -37,6 +37,141 @@ const TIMER_ANIM_ID: usize = 1;
 const TIMER_KEEPALIVE_ID: usize = 2;
 const TIMER_POINTER_ID: usize = 3;
 const TIMER_HOLD_ID: usize = 4;
+const CLEAR_TARGET: u32 = WM_APP + 21;
+const RESET_POSITION: u32 = WM_APP + 22;
+static TARGET_REQUEST: parking_lot::Mutex<Option<super::placement::Bounds>> = parking_lot::Mutex::new(None);
+static CLEARANCE_SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+#[derive(Clone, Copy)]
+struct DragState { pointer: (i32, i32), anchor: (i32, i32), moved: bool }
+thread_local! {
+    static SAVED_POSITION: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    static POSITION: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    static TARGET: std::cell::Cell<Option<super::placement::Bounds>> = const { std::cell::Cell::new(None) };
+    static DRAG: std::cell::Cell<Option<DragState>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn reset_position() {
+    let raw = NOTCH_HWND.load(Ordering::Acquire);
+    if raw != 0 { unsafe { let _ = PostMessageW(HWND(raw as *mut _), RESET_POSITION, WPARAM(0), LPARAM(0)); } }
+}
+
+pub(super) fn detached() -> bool { POSITION.get().or(SAVED_POSITION.get()).is_some() }
+
+pub(super) fn position_preferences(position: Option<(i32, i32)>, auto_avoid: bool, running: bool) {
+    if SAVED_POSITION.replace(position) != position {
+        POSITION.set(None);
+        TARGET.set(None);
+    }
+    if (!running || !auto_avoid) && TARGET.replace(None).is_some() { POSITION.set(None); }
+}
+
+fn request_clearance(bounds: super::placement::Bounds) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK};
+    let raw = NOTCH_HWND.load(Ordering::Acquire);
+    if raw == 0 { return true; }
+    let _serial = CLEARANCE_SERIAL.lock();
+    *TARGET_REQUEST.lock() = Some(bounds);
+    let mut result = 0usize;
+    let sent = unsafe { SendMessageTimeoutW(HWND(raw as *mut _), CLEAR_TARGET, WPARAM(0), LPARAM(0),
+        SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, Some(&mut result)) };
+    sent.0 != 0 && result == 1
+}
+
+fn work_area(x: i32, y: i32) -> super::placement::Bounds {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let display = buadive_cursor::MonitorBinding::from_physical_point(x, y);
+    unsafe {
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            return (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom);
+        }
+    }
+    display.monitor_rect
+}
+
+fn window_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect).ok()?; }
+    Some(rect)
+}
+
+fn clear_target_now(hwnd: HWND, target: super::placement::Bounds) -> bool {
+    let Some(rect) = window_bounds(hwnd) else { return false };
+    {
+        // Never wait for a renderer holding a lock while the agent waits for this reply.
+        let Some(guard) = state_slot().try_lock() else { return false };
+        let Some(st) = guard.as_ref() else { return true };
+        let cfg = st.shared.config.read();
+        if cfg.hide_notch || !cfg.notch_auto_avoid { return true; }
+        if st.typing_active || DRAG.get().is_some() {
+            return !super::placement::intersects((rect.left, rect.top, rect.right, rect.bottom), target);
+        }
+    }
+    TARGET.set(Some(target));
+    let size = (rect.right - rect.left, rect.bottom - rect.top);
+    let work = work_area(rect.left + size.0 / 2, rect.top + size.1 / 2);
+    if let Some((x, y)) = super::placement::avoid_origin(work, size, (rect.left, rect.top), target) {
+        POSITION.set(Some((x + size.0 / 2, y)));
+        unsafe { SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE).is_ok() }
+    } else {
+        // A full-screen canvas can leave no clear corner. Keep the overlay hidden for this
+        // action; presentation also checks TARGET so an animation cannot bring it back.
+        unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+        true
+    }
+}
+
+fn begin_drag(hwnd: HWND, x: i32, y: i32) {
+    let eligible = state_slot().lock().as_ref().is_some_and(|st| {
+        // The leading grip stays separate from the text field, mic and Stop button.
+        !st.expanded || (x as f32 / st.scale <= 30. && y as f32 / st.scale <= COMPACT_H as f32)
+    });
+    if !eligible { return; }
+    if let (Some(rect), Some(pointer)) = (window_bounds(hwnd), buadive_cursor::cursor_pos()) {
+        DRAG.set(Some(DragState { pointer, anchor: ((rect.left + rect.right) / 2, rect.top), moved: false }));
+    }
+}
+
+fn move_drag(hwnd: HWND) -> bool {
+    let Some(mut drag) = DRAG.get() else { return false };
+    let Some((x, y)) = buadive_cursor::cursor_pos() else { return false };
+    let (dx, dy) = (x - drag.pointer.0, y - drag.pointer.1);
+    if !drag.moved && dx.abs().max(dy.abs()) < 6 { return false; }
+    drag.moved = true;
+    DRAG.set(Some(drag));
+    TARGET.set(None);
+    POSITION.set(Some((drag.anchor.0 + dx, drag.anchor.1 + dy)));
+    if let Some(st) = state_slot().lock().as_mut() {
+        st.press_origin = None;
+        st.motion.pressed = false;
+        update_display(st, &buadive_cursor::MonitorBinding::from_physical_point(x, y));
+    }
+    render_and_present(hwnd);
+    true
+}
+
+fn end_drag(hwnd: HWND, cancel: bool) -> bool {
+    let Some(drag) = DRAG.take() else { return false };
+    if !drag.moved { return false; }
+    if cancel {
+        POSITION.set(Some(drag.anchor));
+    } else if let Some(rect) = window_bounds(hwnd) {
+        let anchor = ((rect.left + rect.right) / 2, rect.top);
+        let config = state_slot().lock().as_ref().map(|st| Arc::clone(&st.shared.config));
+        if let Some(config) = config {
+            let mut cfg = config.write();
+            cfg.notch_position = Some(anchor);
+            if let Err(error) = cfg.save() { tracing::warn!("Could not save notch position: {error}"); }
+        }
+        SAVED_POSITION.set(Some(anchor));
+        POSITION.set(Some(anchor));
+    }
+    notch_button(hwnd, ButtonPhase::Cancel, 0, 0);
+    render_and_present(hwnd);
+    true
+}
+
 static HELD_CHORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn chord_down(chord: u32, down: impl Fn(i32) -> bool) -> bool {
@@ -101,7 +236,9 @@ thread_local! {
 }
 
 fn pointer_display() -> buadive_cursor::MonitorBinding {
-    let (x, y) = if buadive_cursor::input::is_synthetic_pointer_active() {
+    let (x, y) = if let Some(anchor) = POSITION.get().or(SAVED_POSITION.get()) {
+        Some(anchor)
+    } else if buadive_cursor::input::is_synthetic_pointer_active() {
         DISPLAY.get().map(|(left, top, _, _)| (left, top))
     } else {
         buadive_cursor::cursor_pos()
@@ -131,7 +268,7 @@ fn sync_pointer_timer(hwnd: HWND) {
 }
 
 fn check_pointer(hwnd: HWND) {
-    if buadive_cursor::input::is_synthetic_pointer_active() {
+    if detached() || DRAG.get().is_some() || buadive_cursor::input::is_synthetic_pointer_active() {
         return;
     }
     let Some((x, y)) = buadive_cursor::cursor_pos() else { return };
@@ -146,6 +283,7 @@ fn check_pointer(hwnd: HWND) {
 }
 
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
+    SAVED_POSITION.set(shared.config.read().notch_position);
     let display = pointer_display();
     let (init_x, top) = panel_origin(display.monitor_rect, IDLE_W, 0);
 
@@ -209,6 +347,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     };
 
     NOTCH_HWND.store(hwnd.0 as isize, Ordering::Release);
+    buadive_cursor::overlay_guard::register(request_clearance);
     if let Some(st) = state_slot().lock().as_mut() {
         update_display(st, &display);
     }
@@ -318,6 +457,16 @@ unsafe extern "system" fn notch_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        CLEAR_TARGET => {
+            let target = TARGET_REQUEST.lock().take();
+            LRESULT(if target.is_none_or(|target| clear_target_now(hwnd, target)) { 1 } else { 0 })
+        }
+        RESET_POSITION => {
+            POSITION.set(None);
+            TARGET.set(None);
+            render_and_present(hwnd);
+            LRESULT(0)
+        }
         RELEASE_HOTKEY => {
             NOTCH_HWND.store(0, Ordering::Release);
             let old = ACTIVE_KEY.swap(0, Ordering::AcqRel);
@@ -391,6 +540,7 @@ unsafe extern "system" fn notch_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if move_drag(hwnd) { return LRESULT(0); }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let changed = {
@@ -449,19 +599,21 @@ unsafe extern "system" fn notch_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             unsafe { let _ = SetCapture(hwnd); }
+            begin_drag(hwnd, x, y);
             notch_button(hwnd, ButtonPhase::Down, x, y);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            notch_button(hwnd, ButtonPhase::Up, x, y);
+            if !end_drag(hwnd, false) { notch_button(hwnd, ButtonPhase::Up, x, y); }
             unsafe {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            end_drag(hwnd, true);
             notch_button(hwnd, ButtonPhase::Cancel, 0, 0);
             unsafe {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -483,9 +635,7 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                handle_notch_char(hwnd, ch);
-            }
+            handle_notch_utf16(hwnd, wparam.0 as u16);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
@@ -565,6 +715,12 @@ fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
         hide = st.shared.config.read().hide_notch;
         needs_redraw |= update_display(st, &display);
     }
+    // An action covering the whole work area temporarily suppresses the notch.
+    // Do not let the always-on-top keepalive reveal it between input samples.
+    if TARGET.get().is_some() && !hide {
+        if needs_redraw { render_and_present(hwnd); }
+        return;
+    }
     needs_redraw |= sync_visibility(hwnd, hide);
     if hide {
         return;
@@ -617,6 +773,7 @@ fn is_cursor_over_interactive(hwnd: HWND) -> bool {
 static PREVIOUS_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 pub(super) fn activate_focus(hwnd: HWND) {
+    TARGET.set(None);
     unsafe {
         let previous = GetForegroundWindow();
         if previous != hwnd {
@@ -662,6 +819,21 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, li
     let h = pixmap.height() as i32;
     let (screen_x, screen_y) = DISPLAY.get()
         .map_or((screen_x, screen_y), |bounds| panel_origin(bounds, w, screen_y));
+    let custom = POSITION.get().or(SAVED_POSITION.get());
+    let mut origin = custom.map_or((screen_x, screen_y), |(cx, y)| (cx - w / 2, y));
+    if custom.is_some() {
+        origin = super::placement::clamp_origin(work_area(origin.0 + w / 2, origin.1), (w, h), origin);
+    }
+    if let Some(target) = TARGET.get() {
+        let work = work_area(origin.0 + w / 2, origin.1);
+        let Some(clear) = super::placement::avoid_origin(work, (w, h), origin, target) else {
+            unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            return;
+        };
+        origin = clear;
+        POSITION.set(Some((origin.0 + w / 2, origin.1)));
+    }
+    let (screen_x, screen_y) = origin;
     unsafe {
         let mem_dc = CreateCompatibleDC(None);
         if mem_dc.is_invalid() {
@@ -696,7 +868,7 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, li
         let old = SelectObject(mem_dc, hbmp);
         let mut dst_pt = POINT { x: screen_x, y: screen_y };
         // Use the chosen display's work area, including taskbars and negative origins.
-        if bottom || lift > 0. {
+        if custom.is_none() && TARGET.get().is_none() && (bottom || lift > 0.) {
             use windows::Win32::Graphics::Gdi::{
                 GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
             };

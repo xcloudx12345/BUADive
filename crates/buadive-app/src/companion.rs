@@ -1300,7 +1300,12 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
+            {
+                let mut config = deps.config.write();
+                // Dragging the notch updates its position outside this window.
+                self.cfg_snapshot.notch_position = config.notch_position;
+                *config = self.cfg_snapshot.clone();
+            }
             crate::notch::wake();
         }
         // Headless previews exercise real switches without a live profile.

@@ -144,6 +144,77 @@ fn cursor_only_tracks_spatial_actions() {
     }
 }
 
+/// Screen area this action may touch. Resolve IDs as well as raw coordinates so
+/// UIA actions and disabled cursor animation still make room for the user's app.
+fn notch_action_bounds(tool: &str, args: &Value, snap: Option<&UiSnapshot>) -> Option<(i32, i32, i32, i32)> {
+    if tool_cue(tool) != ToolCue::Spatial && tool != "type_text" { return None; }
+    let mut points = Vec::new();
+    let coord = |value: &Value| value.as_i64().and_then(|n| i32::try_from(n).ok());
+    fn collect(value: &Value, points: &mut Vec<(i32, i32)>) {
+        if points.len() >= 4096 { return; }
+        if let Some(a) = value.as_array() {
+            if a.len() >= 2 {
+                if let (Some(x), Some(y)) = (a[0].as_i64(), a[1].as_i64()) {
+                    if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+                        points.push((x, y));
+                        return;
+                    }
+                }
+            }
+            for v in a { collect(v, points); }
+        } else if let Some(o) = value.as_object() {
+            for (x, y) in [("x", "y"), ("x1", "y1"), ("x2", "y2"), ("from_x", "from_y"), ("to_x", "to_y")] {
+                if let (Some(x), Some(y)) = (o.get(x).and_then(Value::as_i64), o.get(y).and_then(Value::as_i64)) {
+                    if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) { points.push((x, y)); }
+                }
+            }
+            for key in ["points", "strokes", "shapes", "items"] {
+                if let Some(v) = o.get(key) { collect(v, points); }
+            }
+        }
+    }
+    collect(args, &mut points);
+    if tool == "draw_strokes" {
+        if let Ok(strokes) = parse_draw_strokes_args(args) { points.extend(strokes.into_iter().flatten()); }
+    }
+    // Include rectangles for named controls, and both endpoints of a named drag.
+    if let Some(snap) = snap {
+        for (id, name) in [("id", "name"), ("from_id", "from_name"), ("to_id", "to_name")] {
+            let (id, name) = (args[id].as_str(), args[name].as_str());
+            if id.is_some() || name.is_some() {
+                if let Some(node) = snap.find_node(id, name).filter(|n| !n.rect.is_empty()) {
+                    points.extend([(node.rect.left, node.rect.top), (node.rect.right, node.rect.bottom)]);
+                }
+            }
+        }
+    }
+    // Explicit rectangular regions use x/y/width/height.
+    if let (Some(x), Some(y), Some(w), Some(h)) = (coord(&args["x"]), coord(&args["y"]), coord(&args["width"]), coord(&args["height"])) {
+        points.push((x.saturating_add(w), y.saturating_add(h)));
+    }
+    let &(x, y) = points.first()?;
+    let (mut left, mut top, mut right, mut bottom) = (x, y, x, y);
+    for (x, y) in points { left = left.min(x); top = top.min(y); right = right.max(x); bottom = bottom.max(y); }
+    Some((left.saturating_sub(24), top.saturating_sub(24), right.saturating_add(25), bottom.saturating_add(25)))
+}
+
+#[test]
+fn notch_clearance_covers_clicks_and_the_entire_drag_path() {
+    let click = serde_json::json!({"x": -900, "y": 30});
+    assert_eq!(notch_action_bounds("click", &click, None), Some((-924, 6, -875, 55)));
+    let drag = serde_json::json!({"strokes": [[[10, 20], [400, -100], [50, 300]]]});
+    assert_eq!(notch_action_bounds("draw_strokes", &drag, None), Some((-14, -124, 425, 325)));
+    assert!(notch_action_bounds("screenshot", &click, None).is_none());
+    assert!(notch_action_bounds("click", &serde_json::json!({}), None).is_none());
+    let mut snap = UiSnapshot::default();
+    snap.nodes.push(buadive_uia::UiNode {
+        id: "e1".into(), name: "Save".into(),
+        rect: buadive_uia::Rect { left: 100, top: 10, right: 160, bottom: 50 },
+        ..Default::default()
+    });
+    assert_eq!(notch_action_bounds("click", &serde_json::json!({"id":"e1"}), Some(&snap)), Some((76, -14, 185, 75)));
+}
+
 /// Short verbs for the notch and overlay. Never expose clipboard or typed content here.
 pub(crate) fn action_label(tool: &str) -> &'static str {
     match tool {
@@ -301,6 +372,10 @@ impl ToolExecutor {
             check_cancel()
         };
         check_cancel()?;
+        if let Some(bounds) = notch_action_bounds(tool, args, last_snap) {
+            anyhow::ensure!(buadive_cursor::overlay_guard::clear_target(bounds),
+                "Finish editing or moving the notch before retrying this action");
+        }
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cursor = {
@@ -401,6 +476,12 @@ impl ToolExecutor {
             None
         };
         let cue = |target: Option<(i32, i32)>, label: &str, ripple: bool| -> Result<()> {
+            if matches!(tool, "click_number" | "scroll") {
+                if let Some((x, y)) = target {
+                    anyhow::ensure!(buadive_cursor::overlay_guard::clear_target((x.saturating_sub(24), y.saturating_sub(24), x.saturating_add(25), y.saturating_add(25))),
+                        "Finish editing or moving the notch before retrying this action");
+                }
+            }
             if let Some(c) = cursor {
                 let Some((x, y)) = target else {
                     c.hide();
@@ -1804,6 +1885,11 @@ impl ToolExecutor {
                     ));
                 };
 
+                let resolved = serde_json::json!({"points": src_points.iter().copied().chain(std::iter::once((tx, ty))).collect::<Vec<_>>()});
+                if let Some(bounds) = notch_action_bounds("drag_drop", &resolved, None) {
+                    anyhow::ensure!(buadive_cursor::overlay_guard::clear_target(bounds),
+                        "Finish editing or moving the notch before retrying this action");
+                }
                 let src_label = if src_points.len() > 1 {
                     format!("{} items", src_points.len())
                 } else {

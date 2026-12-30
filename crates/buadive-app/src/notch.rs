@@ -17,6 +17,11 @@ use tiny_skia::{
 #[cfg(windows)]
 #[path = "notch/windows.rs"]
 mod platform;
+#[cfg(any(windows, test))]
+#[path = "notch/placement.rs"]
+mod placement;
+#[cfg(windows)]
+pub use platform::reset_position;
 #[cfg(target_os = "macos")]
 #[path = "notch/macos.rs"]
 mod platform;
@@ -131,6 +136,7 @@ enum NotchHit {
     Stop,
     Mic,
     TypeBox,
+    Send,
     HideOutput,
     ReplyPage(usize),
     ToggleMode,
@@ -266,6 +272,8 @@ struct NotchWindowState {
     stop_flash_until: Option<Instant>,
     typing_active: bool,
     draft: String,
+    draft_selected: bool,
+    pending_surrogate: Option<u16>,
     text_session: u64,
     /// When the reply last written on the screen was published.
     #[cfg(unix)]
@@ -328,6 +336,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         stop_flash_until: None,
         typing_active: false,
         draft: String::new(),
+        draft_selected: false,
+        pending_surrogate: None,
         text_session: buadive_voice::next_session(),
         #[cfg(unix)]
         caption: None,
@@ -595,6 +605,9 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
             if ly <= COMPACT_H as f32 {
                 let stop_active = live.running || listening || reading_aloud;
                 let mic_cx = if stop_active { lw - 46.0 } else { lw - 22.0 };
+                if (st.typing_active || !st.draft.is_empty()) && (lx - (mic_cx - 28.)).abs() <= 12. {
+                    return NotchHit::Send;
+                }
                 if (lx - mic_cx).abs() <= 13.0 {
                     return NotchHit::Mic;
                 }
@@ -603,6 +616,9 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
             // Reading or selecting a page must never change the saved notch mode.
         }
         return NotchHit::None;
+    }
+    if cfg!(windows) && ly <= ROW1_Y0 + ROW1_H && lx >= 32. && lx < EXP_W as f32 - 45. {
+        return NotchHit::TypeBox;
     }
     let g = compute_row_geometry(st.expanded_row, st.motion.drawer.value);
     if lx >= 0.0 && lx <= EXP_W as f32 && ly >= 0.0 && ly <= g.total_h {
@@ -684,12 +700,19 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
                 toggle_mic(hwnd);
             }
         }
+        NotchHit::Send => {
+            st.typing_active = true;
+            drop(guard);
+            #[cfg(windows)]
+            handle_notch_char(hwnd, '\r');
+        }
         NotchHit::Mic => {
             drop(guard);
             toggle_mic(hwnd);
         }
         NotchHit::TypeBox => {
             st.typing_active = true;
+            st.draft_selected = false;
             st.expanded = true;
             start_animation(hwnd, st);
             drop(guard);
@@ -766,6 +789,36 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
     }
 }
 
+/// WM_CHAR supplies UTF-16 units, including surrogate pairs for pasted/IME text.
+#[cfg(any(windows, test))]
+fn decode_notch_unit(unit: u16, pending: &mut Option<u16>) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&unit) { *pending = Some(unit); return None; }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        return pending.take().and_then(|high| char::from_u32(
+            0x10000 + ((u32::from(high) - 0xD800) << 10) + u32::from(unit) - 0xDC00));
+    }
+    *pending = None;
+    char::from_u32(u32::from(unit))
+}
+
+#[cfg(windows)]
+pub(super) fn handle_notch_utf16(hwnd: Window, unit: u16) {
+    let ch = {
+        let mut guard = state_slot().lock();
+        let Some(st) = guard.as_mut().filter(|st| st.typing_active) else { return };
+        decode_notch_unit(unit, &mut st.pending_surrogate)
+    };
+    if let Some(ch) = ch { handle_notch_char(hwnd, ch); }
+}
+
+#[test]
+fn notch_input_preserves_vietnamese_and_surrogate_pairs() {
+    let mut pending = None;
+    let decoded: String = "Mở trình duyệt 👋".encode_utf16().filter_map(|u| decode_notch_unit(u, &mut pending)).collect();
+    assert_eq!(decoded, "Mở trình duyệt 👋");
+    assert_eq!(decode_notch_unit(0xDC00, &mut pending), None);
+}
+
 #[cfg(windows)]
 pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
     let mut guard = state_slot().lock();
@@ -777,6 +830,8 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
         '\r' | '\n' => {
             let text = st.draft.trim().to_string();
             st.draft.clear();
+            st.draft_selected = false;
+            st.pending_surrogate = None;
             st.typing_active = false;
             let hub = st.shared.hub.clone();
             let session = st.text_session;
@@ -794,8 +849,27 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             }
             render_and_present(hwnd);
         }
+        '\x01' => {
+            st.draft_selected = true;
+            drop(guard);
+            render_and_present(hwnd);
+        }
+        '\x03' => {
+            if st.draft_selected { let _ = buadive_cursor::clipboard_write_text(&st.draft); }
+        }
+        '\x16' => {
+            if let Ok(buadive_cursor::ClipboardContent::Text(text)) = buadive_cursor::clipboard_read(32_000) {
+                if st.draft_selected { st.draft.clear(); }
+                st.draft_selected = false;
+                // Pasted line breaks never submit a command.
+                st.draft.extend(text.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()));
+            }
+            drop(guard);
+            render_and_present(hwnd);
+        }
         '\x08' => {
-            st.draft.pop();
+            if st.draft_selected { st.draft.clear(); } else { st.draft.pop(); }
+            st.draft_selected = false;
             st.last_tick = Instant::now();
             drop(guard);
             render_and_present(hwnd);
@@ -816,6 +890,8 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             render_and_present(hwnd);
         }
         c if !c.is_control() => {
+            if st.draft_selected { st.draft.clear(); }
+            st.draft_selected = false;
             st.draft.push(c);
             st.last_tick = Instant::now();
             drop(guard);
@@ -925,6 +1001,7 @@ fn tick_notch_animation(hwnd: Window) {
         update_caption(st);
         let live = live_status(st);
         if live.running
+            && !st.typing_active
             && !buadive_cursor::is_synthetic_escape_active()
             && escape_down()
         {
@@ -1008,7 +1085,11 @@ fn tick_notch_animation(hwnd: Window) {
         let reduced = false;
         let lift_target = {
             let cfg = st.shared.config.read();
-            if cfg.floating_notch || cfg.bottom_notch { 1. } else { 0. }
+            #[cfg(windows)]
+            let detached = platform::detached();
+            #[cfg(not(windows))]
+            let detached = false;
+            if cfg.floating_notch || cfg.bottom_notch || detached { 1. } else { 0. }
         };
         let lift_settled = st.motion.lift.advance(lift_target, dt, reduced);
         let settled = st.motion.advance(st.expanded, compact, target_extra, dt, reduced);
@@ -1063,9 +1144,18 @@ fn render_and_present(hwnd: Window) {
     let Some(st) = guard.as_mut() else { return };
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
+    #[cfg(windows)]
+    {
+        let cfg = st.shared.config.read();
+        platform::position_preferences(cfg.notch_position, cfg.notch_auto_avoid, st.shared.harness.status().running);
+    }
     let (hidden, floating, bottom) = {
         let cfg = st.shared.config.read();
-        (cfg.hide_notch, cfg.floating_notch || cfg.bottom_notch, cfg.bottom_notch)
+        #[cfg(windows)]
+        let detached = platform::detached();
+        #[cfg(not(windows))]
+        let detached = false;
+        (cfg.hide_notch, cfg.floating_notch || cfg.bottom_notch || detached, cfg.bottom_notch)
     };
     if hidden {
         st.press_origin = None;
@@ -1506,6 +1596,23 @@ fn paint_compact_notch(
     // Primary bold monochrome label + subtle inline context (or Skydive inline composer when typing!)
     draw_mic(&mut frame, text_right - 8., cy, scale, alpha, rows.listening || rows.monitoring);
     let text_right = text_right - 22.;
+    let text_right = if rows.typing_active || !rows.draft.is_empty() {
+        let cx = text_right - 14.;
+        paint.set_color(Color::from_rgba8(146, 199, 249, alpha));
+        let mut arrow = PathBuilder::new();
+        arrow.move_to(cx - 4., cy + 2.);
+        arrow.line_to(cx, cy - 2.);
+        arrow.line_to(cx + 4., cy + 2.);
+        arrow.move_to(cx, cy - 2.);
+        arrow.line_to(cx, cy + 5.);
+        if let Some(path) = arrow.finish() { frame.stroke_path(&path, &paint, &round_stroke(1.5), transform, None); }
+        text_right - 28.
+    } else { text_right };
+    // A visible leading grip gives dragging its own target, separate from the text and mic.
+    paint.set_color(Color::from_rgba8(130, 145, 165, alpha));
+    for x in [14., 20.] { for y in [cy - 3., cy + 3.] {
+        if let Some(dot) = PathBuilder::from_circle(x, y, 1.) { frame.fill_path(&dot, &paint, FillRule::Winding, transform, None); }
+    }}
     let text_x = if rows.typing_active || !rows.draft.is_empty() { 40.0 } else { 74.0 };
     let max_text_w = (text_right - text_x).max(40.0) * scale;
     let face_bold = bold.or(regular);
@@ -1517,7 +1624,7 @@ fn paint_compact_notch(
     if rows.typing_active || !rows.draft.is_empty() {
         if let Some(fr) = face_reg {
             let (shown, col) = if rows.draft.is_empty() {
-                ("Control computer".to_string(), scale_rgb((146, 160, 182), alpha_f))
+                ("Type a command…".to_string(), scale_rgb((146, 160, 182), alpha_f))
             } else {
                 (truncate_tail(rows.draft, fr, primary_px, max_text_w - 4.0 * scale), scale_rgb((244, 246, 250), alpha_f))
             };

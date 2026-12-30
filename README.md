@@ -69,6 +69,14 @@ BUA Dive saves time by deciding which work Windows can do locally and which deci
 | “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
 | “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
 
+### Type and move the Windows notch
+
+Click the idle notch, or the text area of an open notch, to type a command. Press **Enter** or click the **up arrow** to send it. The microphone button works independently, so voice and typed corrections can share the same run. **Ctrl+V** pastes text without sending it; **Ctrl+A** selects the draft. **Esc** clears a draft, then leaves text entry when it is empty. Clicking away keeps your draft.
+
+Drag the leading **dot grip** (or drag the collapsed notch) to place it anywhere on a display. The position is saved. Under **Settings → Controls**, use **Reset notch position** to return to the top/bottom placement, or switch **Move notch out of the way** off.
+
+With automatic avoidance on, the notch moves clear before coordinate or named-control actions, including drawing paths, even if cursor animation is disabled. It stays inside the monitor's usable area. If the action covers every available position, the notch temporarily hides until it can safely reappear. After the run it returns to your chosen position. It does not move while you are typing or dragging; a conflicting action is deferred with an error for the agent to retry.
+
 ### Three words at a time
 
 The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
