@@ -66,6 +66,7 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
     let (done, rx) = mpsc::sync_channel(1);
     let failed = done.clone();
     let mut ended = false;
+    let meter = guard.clone();
     let stream = device.build_output_stream(
         &config,
         move |data: &mut [T], _| {
@@ -73,9 +74,15 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
             if ended {
                 return;
             }
+            let mut energy = 0.0_f32;
+            let mut count = 0usize;
             for frame in data.chunks_mut(channels) {
                 match samples.next(rate) {
-                    Ok(sample) => frame.fill(T::from_sample(sample)),
+                    Ok(sample) => {
+                        energy += sample * sample;
+                        count += 1;
+                        frame.fill(T::from_sample(sample));
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         ended = true;
@@ -83,6 +90,9 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(
                         break;
                     }
                 }
+            }
+            if count > 0 {
+                meter.record_playback_level((energy / count as f32).sqrt());
             }
         },
         move |e| {

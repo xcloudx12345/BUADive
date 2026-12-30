@@ -108,9 +108,9 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
-            .children(cfg!(unix).then(|| toggle_row(
+            .child(toggle_row(
                 "Answers on screen",
-                "Show replies on the display with your pointer instead of in the notch. Replies follow the pointer between displays. Skip confirmations of visible actions. Esc hides the reply.",
+                "Ask for a corner or a position like “reply at 75%, 25%”. Otherwise the model or app picks a spot on the display with your pointer. Esc hides the reply.",
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {
@@ -119,7 +119,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     crate::notch::wake();
                 },
                 k,
-            )))
+            ))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),

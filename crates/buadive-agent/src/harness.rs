@@ -62,6 +62,8 @@ pub struct LiveStatus {
     pub output_updated_at: Option<Instant>,
     /// `output_text` only confirms something the user can already see.
     pub output_quiet: bool,
+    /// Preferred position for the current caption, in percent. None means automatic.
+    pub reply_at: Option<[u8; 2]>,
     /// The answer so far, while the model is still writing it. Not yet accepted as the reply.
     pub draft_text: String,
     /// Compact network warning badge shown in Notch & Companion when internet is degraded/offline
@@ -78,7 +80,13 @@ impl LiveStatus {
         (self.running && (self.activity == *activity || brief_hold)).then_some((*activity, text))
     }
 
+    #[cfg(test)]
     fn publish_reply(&mut self, text: &str) {
+        self.publish_positioned_reply(text, None);
+    }
+
+    fn publish_positioned_reply(&mut self, text: &str, model: Option<[u8; 2]>) {
+        self.reply_at = requested_reply_position(&self.goal).or(model);
         #[cfg(target_os = "linux")]
         if silent_voice_reply(text, false) {
             self.output_text.clear();
@@ -363,6 +371,7 @@ impl AgentHarness {
             }
             status.running = true;
             status.activity = Activity::Reading;
+            status.reply_at = None;
             status.output_text.clear();
             status.draft_text.clear();
             status.output_clock.clear();
@@ -645,6 +654,7 @@ impl AgentHarness {
         const MAX_VISUAL_VERIFY_PASSES: usize = 2;
         let mut final_success = false;
         let mut final_quiet = false;
+        let mut final_position = None;
         #[cfg(target_os = "linux")]
         let mut silent = false;
         #[cfg(not(target_os = "linux"))]
@@ -854,7 +864,7 @@ impl AgentHarness {
                             total_history_turns += 1;
                             self.executor.memory.append_session_turn(&input.text, &final_summary);
                             log("Interruption completed", &final_summary);
-                            self.live_status.write().publish_reply(&final_summary);
+                            self.live_status.write().publish_positioned_reply(&final_summary, final_position);
                         } else {
                             log("Discarded current task", &input.text);
                         }
@@ -982,6 +992,7 @@ impl AgentHarness {
                 provider_turns_in_session = 0;
                 precompact_launched = false;
                 final_success = false;
+                final_position = None;
                 final_summary.clear();
                 #[cfg(target_os = "linux")]
                 {
@@ -3134,6 +3145,7 @@ impl AgentHarness {
             let stream_attempt_id = attempt_id;
             status_arc.write().draft_text.clear();
             // Only stream answers that will not be held back for more speech or a game still in play.
+            let user_position = requested_reply_position(&input.text);
             let stream_answer = !spoken && cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
                 && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
@@ -3255,8 +3267,10 @@ impl AgentHarness {
                         }
                         if stream_answer && answer.len() <= 16_384 {
                             answer.push_str(&t);
-                            if let Some(text) = partial_answer(&answer) {
-                                status_arc.write().draft_text = text;
+                            if let Some((text, pos)) = partial_answer(&answer) {
+                                let mut status = status_arc.write();
+                                status.reply_at = user_position.or(pos);
+                                status.draft_text = text;
                             }
                         }
                         if json.len() <= 4096 {
@@ -3939,7 +3953,7 @@ impl AgentHarness {
             match decision {
                 #[cfg(target_os = "linux")]
                 AgentDecision::Ignore => unreachable!("handled before dispatch"),
-                AgentDecision::Done { thought, summary, quiet } => {
+                AgentDecision::Done { thought, summary, quiet, reply_at } => {
                     if let Some(th) = thought {
                         self.traces.push_event(
                             &run_id,
@@ -4092,7 +4106,7 @@ impl AgentHarness {
                         );
                         {
                             let mut st = self.live_status.write();
-                            st.publish_reply(&summary);
+                            st.publish_positioned_reply(&summary, reply_at);
                             st.begin_tool("watch_dom", &serde_json::Value::Null);
                         }
                         let args = serde_json::json!({"ms": 15000, "until_change": true});
@@ -4310,6 +4324,7 @@ impl AgentHarness {
                         }
                     }
                     final_success = !is_clarification_or_incomplete(&summary);
+                    final_position = reply_at;
                     final_quiet = quiet;
                     final_summary = summary;
                     if final_success && !pending.is_empty() {
@@ -4901,6 +4916,7 @@ impl AgentHarness {
                                 break;
                             }
                             final_success = !is_clarification_or_incomplete(&final_summary);
+                            final_position = buadive_providers::decision::reply_position(&planned.args);
                             final_quiet = planned.args.get("quiet").and_then(|v| v.as_bool()) == Some(true);
                             if final_success && !pending.is_empty() && !is_placeholder_done(&final_summary) {
                                 transition = Some(Change::Finished);
@@ -5702,7 +5718,7 @@ impl AgentHarness {
                 st.output_updated_at = None;
                 st.action_flash = None;
             } else {
-                st.publish_reply(&final_summary);
+                st.publish_positioned_reply(&final_summary, final_position);
             }
             let stopped = matches!(final_summary.as_str(), "Cancelled by user." | "Stopped by user.");
             st.output_quiet = stopped || (final_success && final_quiet && !mentions_problem(&final_summary));
@@ -7018,9 +7034,59 @@ fn public_plan(raw: &str) -> Option<String> {
     (!plan.trim().is_empty()).then(|| plan.trim().chars().take(240).collect())
 }
 
+/// Only localize a reply when the location modifies the answer itself. A button
+/// mentioned elsewhere in the task must not pin the answer to that button.
+fn requested_reply_position(goal: &str) -> Option<[u8; 2]> {
+    let normalized = goal.to_lowercase().replace("top-", "top ").replace("bottom-", "bottom ");
+    let words = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    for cue in ["trả lời ", "câu trả lời ", "hiện kết quả ", "hiển thị kết quả ",
+                "reply ", "answer ", "show the result ", "respond "] {
+        let Some((before, rest)) = words.rsplit_once(cue) else { continue };
+        if before.ends_with(char::is_alphanumeric) { continue; }
+        let mut rest = rest;
+        for prefix in ["ở ", "tại ", "vào ", "in ", "at ", "on ", "the ", "góc ", "bên "] {
+            rest = rest.strip_prefix(prefix).unwrap_or(rest);
+        }
+        for (name, pos) in [
+            ("trên bên trái", [0, 0]), ("trên trái", [0, 0]), ("top left", [0, 0]),
+            ("trên bên phải", [100, 0]), ("trên phải", [100, 0]), ("top right", [100, 0]),
+            ("dưới bên trái", [0, 100]), ("dưới trái", [0, 100]), ("bottom left", [0, 100]),
+            ("dưới bên phải", [100, 100]), ("dưới phải", [100, 100]), ("bottom right", [100, 100]),
+            ("giữa màn hình", [50, 50]), ("center", [50, 50]), ("centre", [50, 50]),
+            ("top center", [50, 0]), ("bottom center", [50, 100]),
+            ("trái màn hình", [0, 50]), ("phải màn hình", [100, 50]),
+            ("left side", [0, 50]), ("right side", [100, 50]),
+        ] {
+            if rest.strip_prefix(name).is_some_and(|tail| !tail.starts_with(char::is_alphanumeric)) {
+                return Some(pos);
+            }
+        }
+        // An exact pair such as “reply at 72%, 30%”.
+        if let Some((x, rest)) = rest.split_once('%')
+            && let Some((y, _)) = rest.trim_start_matches([',', ' ']).split_once('%')
+            && let (Ok(x), Ok(y)) = (x.parse::<u8>(), y.parse::<u8>())
+            && x <= 100 && y <= 100
+        {
+            return Some([x, y]);
+        }
+    }
+    None
+}
+
+#[test]
+fn positions_apply_to_the_reply_and_survive_streaming() {
+    assert_eq!(requested_reply_position("Trả lời ở góc dưới bên phải nhé"), Some([100, 100]));
+    assert_eq!(requested_reply_position("Reply at 72%, 30%"), Some([72, 30]));
+    assert_eq!(requested_reply_position("Click the top right and answer the question"), None);
+    let (text, pos) = partial_answer(r#"{"reply_at":[10,80],"done":"Xin chào"#).unwrap();
+    assert_eq!((text.as_str(), pos), ("Xin chào", Some([10, 80])));
+    assert_eq!(requested_reply_position("Answer in the top-left").or(pos), Some([0, 0]));
+}
+
 /// The text of a top-level `"done"` answer, as far as it has arrived. A `done` step inside a batch
 /// doesn't count: the steps before it haven't run yet.
-fn partial_answer(raw: &str) -> Option<String> {
+fn partial_answer(raw: &str) -> Option<(String, Option<[u8; 2]>)> {
+    let mut position = None;
     let mut rest = raw[raw.find('{')? + 1..].trim_start();
     loop {
         let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
@@ -7029,7 +7095,11 @@ fn partial_answer(raw: &str) -> Option<String> {
         if name == "done" { break; }
         let mut value = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
         // A confirmation of something visible is never written out.
-        if value.next()?.ok()? == true && name == "quiet" { return None; }
+        let field = value.next()?.ok()?;
+        if name == "quiet" && field == true { return None; }
+        if name == "reply_at" {
+            position = buadive_providers::decision::reply_position(&serde_json::json!({"reply_at":field}));
+        }
         rest = rest[value.byte_offset()..].trim_start().strip_prefix(',')?.trim_start();
     }
     let text = rest.strip_prefix('"')?;
@@ -7043,7 +7113,7 @@ fn partial_answer(raw: &str) -> Option<String> {
     // An escape cut in half, or half of a surrogate pair, waits for the rest.
     for _ in 0..3 {
         if let Ok(answer) = serde_json::from_str::<String>(&format!("\"{text}\"")) {
-            return (!is_placeholder_done(&answer)).then_some(answer);
+            return (!is_placeholder_done(&answer)).then_some((answer, position));
         }
         text = &text[..text.rfind('\\')?];
     }
@@ -7263,7 +7333,7 @@ mod tests {
 
     #[test]
     fn answers_can_be_read_while_they_arrive() {
-        let part = super::partial_answer;
+        let part = |raw: &str| super::partial_answer(raw).map(|(text, _)| text);
         assert_eq!(part(r#"{"done":"Red, gre"#).as_deref(), Some("Red, gre"));
         assert_eq!(part("```json\n{ \"thought\": \"Say \\\"done\\\"\", \"done\" : \"Red").as_deref(), Some("Red"));
         assert_eq!(part(r#"{"done":"Say \"hi\" now"}"#).as_deref(), Some("Say \"hi\" now"));

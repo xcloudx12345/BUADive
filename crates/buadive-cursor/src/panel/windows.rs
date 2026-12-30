@@ -74,6 +74,11 @@ impl Panel {
         present_layered(self.0, x, y, pixmap, opacity);
     }
 
+    pub fn present_scaled(&self, x: i32, y: i32, pixmap: &Pixmap, _scale: f32, opacity: f32) {
+        // The pixmap already includes DPI scaling. Win32 takes physical pixels.
+        self.present(x, y, pixmap, opacity);
+    }
+
     pub fn raise(&self) {
         unsafe {
             let _ = SetWindowPos(
@@ -111,6 +116,15 @@ pub(crate) fn monitor_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
         let r = info.rcMonitor;
         (r.left, r.top, r.right, r.bottom)
     })
+}
+
+pub(crate) fn caption_screen_at(x: i32, y: i32) -> Option<crate::caption::Screen> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() { return None; }
+    let r = info.rcWork;
+    let scale = crate::MonitorBinding::from_physical_point(x, y).scale.clamp(1., 3.);
+    Some(crate::caption::Screen { bounds: (r.left, r.top, r.right, r.bottom), scale })
 }
 
 pub(crate) fn escape_down() -> bool {

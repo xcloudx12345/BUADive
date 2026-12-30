@@ -644,8 +644,7 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WAKE => {
             if let Some(st) = state_slot().lock().as_mut() {
-                st.last_tick = Instant::now();
-                ensure_timer(hwnd, st, true);
+                start_animation(hwnd, st);
             }
             LRESULT(0)
         }

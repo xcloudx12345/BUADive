@@ -136,8 +136,7 @@ fn handle(input: Input) {
         Input::ToggleMode => toggle_notch_mode(Window),
         Input::Wake => {
             if let Some(st) = state_slot().lock().as_mut() {
-                st.last_tick = Instant::now();
-                ensure_timer(Window, st, true);
+                start_animation(Window, st);
             }
         }
         Input::Button(phase, x, y) => {

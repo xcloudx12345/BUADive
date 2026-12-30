@@ -32,7 +32,6 @@ pub struct VoiceUiState {
     pub backend_label: String,
     pub partial_transcript: String,
     pub last_heard: String,
-    #[cfg(target_os = "linux")]
     /// Only actual VAD frames refresh the indicator, never background RMS.
     pub last_voice_frame: Option<Instant>,
     pub rms_level: f32,
@@ -488,6 +487,7 @@ fn run_with_config(
                     let mut st = ui.write();
                     st.listening = false;
                     st.rms_level = 0.0;
+                    st.last_voice_frame = None;
                     st.waveform = [0.0; 16];
                     break;
                 }
@@ -501,6 +501,7 @@ fn run_with_config(
                     let mut st = ui.write();
                     st.listening = false;
                     st.rms_level = 0.0;
+                    st.last_voice_frame = None;
                     st.waveform = [0.0; 16];
                 }
                 Err(e) => {
@@ -513,6 +514,7 @@ fn run_with_config(
                         let mut st = ui.write();
                         st.listening = false;
                         st.rms_level = 0.0;
+                        st.last_voice_frame = None;
                         st.waveform = [0.0; 16];
                         st.last_error = Some(format!("Mic error: {e:#}"));
                     }
@@ -582,6 +584,7 @@ fn run_with_config(
                 let mut st = ui.write();
                 st.listening = false;
                 st.rms_level = 0.0;
+                st.last_voice_frame = None;
                 st.waveform = [0.0; 16];
             }
         }
@@ -872,11 +875,10 @@ fn run_continuous_listening(
 
             if !standby {
                 let mut st = ui.write();
-                #[cfg(target_os = "linux")]
                 if voiced { st.last_voice_frame = Some(Instant::now()); }
                 st.rms_level = rms;
                 st.waveform.rotate_left(1);
-                st.waveform[15] = (rms * 32.0).clamp(0.06, 1.0);
+                st.waveform[15] = (rms * 12.).clamp(0., 1.).sqrt();
             }
 
             if !stream_active {

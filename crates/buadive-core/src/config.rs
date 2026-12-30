@@ -733,7 +733,7 @@ pub struct AppConfig {
     /// Resolve pointing questions against the window under the physical cursor.
     #[serde(default = "default_true")]
     pub pointer_context: bool,
-    /// Write replies on a blank part of the screen instead of in the notch (macOS)
+    /// Write replies on the pointer display, with automatic or requested placement.
     #[serde(default)]
     pub answers_on_screen: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
@@ -856,7 +856,7 @@ impl AppConfig {
     }
 
     pub fn shows_answers_on_screen(&self) -> bool {
-        cfg!(unix) && self.answers_on_screen
+        self.answers_on_screen
     }
 
     /// Sends no request to check the model before a local command, and none for a sentence that is

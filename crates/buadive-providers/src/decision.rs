@@ -23,6 +23,8 @@ pub enum AgentDecision {
         summary: String,
         /// It only confirms something the user can already see.
         quiet: bool,
+        /// Position of the reply in percent of the usable display, independent of tool coordinates.
+        reply_at: Option<[u8; 2]>,
     },
 }
 
@@ -203,6 +205,13 @@ fn strip_outer_fence(s: &str) -> &str {
     t
 }
 
+pub fn reply_position(value: &Value) -> Option<[u8; 2]> {
+    let coords = value.get("reply_at")?.as_array()?;
+    let [x, y] = coords.as_slice() else { return None };
+    let (x, y) = (x.as_u64()?, y.as_u64()?);
+    (x <= 100 && y <= 100).then_some([x as u8, y as u8])
+}
+
 fn is_quiet(value: &Value) -> bool {
     value.get("quiet").and_then(|v| v.as_bool()) == Some(true)
 }
@@ -220,6 +229,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let reply_at = obj.get("args").and_then(reply_position).or_else(|| reply_position(val));
     let quiet = is_quiet(val) || obj.get("args").is_some_and(is_quiet);
 
     // Batch multi-action steps: {"steps": [{"tool": "...", "args": {...}}, ...]}
@@ -238,6 +248,11 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                             args.insert("quiet".into(), Value::Bool(true));
                         }
                     }
+                    if tool.trim() == "done" && let Some(args) = args.as_object_mut()
+                        && let Some(pos) = reply_position(item).or(reply_at)
+                    {
+                        args.entry("reply_at").or_insert_with(|| serde_json::json!(pos));
+                    }
                     steps.push(PlannedStep {
                         tool: tool.trim().to_string(),
                         args,
@@ -254,7 +269,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Done")
                     .to_string();
-                return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args) });
+                return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args), reply_at: reply_position(&steps[0].args) });
             }
             return Some(AgentDecision::Steps { thought, steps });
         }
@@ -276,7 +291,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("Task completed.")
                 .to_string();
-            return Some(AgentDecision::Done { thought, summary, quiet });
+            return Some(AgentDecision::Done { thought, summary, quiet, reply_at });
         }
         let args = obj
             .get("args")
@@ -302,6 +317,7 @@ fn parse_decision_value(val: &Value) -> Option<AgentDecision> {
             thought,
             summary: summary.trim().to_string(),
             quiet,
+            reply_at,
         });
     }
 
@@ -345,15 +361,18 @@ fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
             .and_then(|v| v.as_str())
         {
             let tool = op.trim().to_string();
-            let args = obj
+            let mut args = obj
                 .get("args")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(Default::default()));
+            if tool == "done" && let Some(args) = args.as_object_mut() && let Some(pos) = reply_position(&val) {
+                args.entry("reply_at").or_insert_with(|| serde_json::json!(pos));
+            }
             steps.push(PlannedStep { tool, args });
         } else if let Some(done) = obj.get("done").and_then(|v| v.as_str()) {
             steps.push(PlannedStep {
                 tool: "done".into(),
-                args: serde_json::json!({ "summary": done.trim(), "quiet": is_quiet(&val) }),
+                args: serde_json::json!({ "summary": done.trim(), "quiet": is_quiet(&val), "reply_at": reply_position(&val) }),
             });
         }
     }
@@ -369,7 +388,7 @@ fn parse_jsonl_decision(raw: &str) -> Option<AgentDecision> {
             .and_then(|v| v.as_str())
             .unwrap_or("Done")
             .to_string();
-        return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args) });
+        return Some(AgentDecision::Done { thought, summary, quiet: is_quiet(&steps[0].args), reply_at: reply_position(&steps[0].args) });
     }
     Some(AgentDecision::Steps { thought, steps })
 }
@@ -393,6 +412,23 @@ mod tests {
         let AgentDecision::Steps { steps, .. } = extract_decision(batch).unwrap() else { panic!() };
         assert_eq!(steps[1].args["quiet"], true);
         assert!(steps[0].args.get("quiet").is_none());
+    }
+
+    #[test]
+    fn reply_position_is_bounded_and_only_applies_to_the_answer() {
+        for raw in [
+            r#"{"reply_at":[73,8],"done":"42"}"#,
+            r#"{"tool":"done","args":{"summary":"42","reply_at":[73,8]}}"#,
+            r#"{"steps":[{"tool":"done","args":{"summary":"42","reply_at":[73,8]}}]}"#,
+        ] {
+            assert!(matches!(extract_decision(raw).unwrap(), AgentDecision::Done {
+                reply_at: Some([73, 8]), summary, ..
+            } if summary == "42"));
+        }
+        for raw in ["[1]", "[50,101]", "[-1,2]", "[0.5,2]", "[50,50,50]"] {
+            let obj: Value = serde_json::from_str(&format!(r#"{{"reply_at":{raw}}}"#)).unwrap();
+            assert_eq!(reply_position(&obj), None);
+        }
     }
 
     #[test]

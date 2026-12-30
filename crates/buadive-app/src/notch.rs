@@ -267,7 +267,7 @@ struct NotchWindowState {
     mic_until: Option<Instant>,
     last_tick: Instant,
     scale: f32,
-    wave: [f32; 16],
+    wave: SoundWave,
     timer_running: bool,
     stop_flash_until: Option<Instant>,
     typing_active: bool,
@@ -276,11 +276,9 @@ struct NotchWindowState {
     pending_surrogate: Option<u16>,
     text_session: u64,
     /// When the reply last written on the screen was published.
-    #[cfg(unix)]
     caption: Option<Instant>,
-    /// How much of an unfinished answer has been sent to the screen.
-    #[cfg(unix)]
-    drafted: usize,
+    drafted: String,
+    draft_at: Option<[u8; 2]>,
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -331,7 +329,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         mic_until: None,
         last_tick: Instant::now(),
         scale: 1.0,
-        wave: [0.0; 16],
+        wave: SoundWave::default(),
         timer_running: false,
         stop_flash_until: None,
         typing_active: false,
@@ -339,10 +337,9 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         draft_selected: false,
         pending_surrogate: None,
         text_session: buadive_voice::next_session(),
-        #[cfg(unix)]
         caption: None,
-        #[cfg(unix)]
-        drafted: 0,
+        drafted: String::new(),
+        draft_at: None,
     });
 
     std::thread::Builder::new()
@@ -419,7 +416,11 @@ fn toggle_notch_mode(hwnd: Window) {
 /// Dismiss only this reply. The next reply has a different timestamp.
 pub fn dismiss_output() {
     if let Some(st) = state_slot().lock().as_mut() {
-        st.dismissed_output_at = live_status(st).output_updated_at;
+        st.dismissed_output_at = st.shared.harness.status().output_updated_at;
+        if st.caption.take().is_some() || !st.drafted.is_empty() {
+            st.drafted.clear();
+            buadive_cursor::clear_caption();
+        }
         st.hovered_hide = false;
         st.expanded_row = None;
     }
@@ -435,38 +436,42 @@ fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, o
 
 /// The agent's status as the notch shows it. A reply written on the screen doesn't hold the notch open.
 fn live_status(st: &NotchWindowState) -> LiveStatus {
-    let mut live = st.shared.harness.status();
-    if st.shared.config.read().shows_answers_on_screen() {
+    notch_status(st.shared.harness.status(), st.shared.config.read().shows_answers_on_screen())
+}
+
+fn notch_status(mut live: LiveStatus, on_screen: bool) -> LiveStatus {
+    if on_screen {
         live.output_updated_at = None;
+        live.output_text.clear();
     }
     live
 }
 
-/// Writes each reply on the screen as it arrives, and clears it when the next task starts.
-#[cfg(unix)]
-fn update_caption(st: &mut NotchWindowState) {
-    let live = st.shared.harness.status();
-    let on = st.shared.config.read().shows_answers_on_screen();
+/// Use the same snapshot for the caption and the drawer, including the frame
+/// where a streamed draft becomes a completed answer.
+fn update_caption(st: &mut NotchWindowState, live: &LiveStatus, on: bool) {
     let draft = live.draft_text.trim();
     if on && !draft.is_empty() {
-        if draft.len() != st.drafted {
-            st.drafted = draft.len();
-            buadive_cursor::stream_caption(draft);
+        if draft != st.drafted || st.draft_at != live.reply_at {
+            draft.clone_into(&mut st.drafted);
+            st.draft_at = live.reply_at;
+            buadive_cursor::stream_caption_at(draft, live.reply_at);
         }
         return;
     }
     let text = live.output_text.trim();
-    let latest = live.output_updated_at.filter(|_| on && !text.is_empty() && !live.output_quiet);
-    if latest == st.caption && st.drafted == 0 {
-        return;
-    }
-    // A draft that ends without a new reply was withdrawn, so it is cleared.
+    let latest = live.output_updated_at.filter(|at| {
+        on && !text.is_empty() && !live.output_quiet && Some(*at) != st.dismissed_output_at
+    });
+    if latest == st.caption && st.drafted.is_empty() { return; }
     let new = latest.filter(|_| latest != st.caption);
-    (st.caption, st.drafted) = (latest, 0);
+    st.caption = latest;
+    st.drafted.clear();
     match new {
-        Some(_) => buadive_cursor::show_caption(text, buadive_cursor::reading_time(text)),
+        Some(_) => buadive_cursor::show_caption_at(text, buadive_cursor::reading_time(text), live.reply_at),
         None => buadive_cursor::clear_caption(),
     }
+}
 }
 
 /// Returns whether the agent's latest output should be shown in the compact output drawer.
@@ -990,16 +995,82 @@ fn reveal(progress: f32, start: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+/// The transcript can outlive the audio by several seconds.
+fn mic_speaking(listening: bool, voice: &buadive_voice::VoiceUiState) -> bool {
+    listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(260))
+}
+
+#[derive(Default)]
+struct SoundWave {
+    bars: [f32; 16],
+    playback: [f32; 16],
+    elapsed: f32,
+    reading: bool,
+}
+
+impl SoundWave {
+    fn advance(&mut self, mic: Option<&[f32; 16]>, playback: Option<f32>, dt: f32, reduced: bool) {
+        if self.reading != playback.is_some() {
+            self.playback.fill(0.);
+            self.bars.fill(0.);
+            self.elapsed = 0.;
+            self.reading = playback.is_some();
+        }
+        // Match the mic's 512-sample buckets at 16 kHz at any display refresh rate.
+        if let Some(level) = playback {
+            self.elapsed += dt;
+            while self.elapsed >= 0.032 {
+                self.elapsed -= 0.032;
+                self.playback.rotate_left(1);
+                self.playback[15] = 0.;
+            }
+            self.playback[15] = self.playback[15].max(level);
+        }
+        for (i, bar) in self.bars.iter_mut().enumerate() {
+            let target = if self.reading { self.playback[i] } else { mic.map_or(0., |v| v[i]) };
+            let rate = if target > *bar { 46.0_f32 } else { 13. };
+            *bar = if reduced {
+                if mic.is_some() || self.reading { [0.25, 0.55, 0.35, 0.7][i % 4] } else { 0. }
+            } else {
+                *bar + (target - *bar) * (1. - (-rate * dt).exp())
+            };
+        }
+    }
+}
+
+#[test]
+fn voice_meter_tracks_audio_and_decays_independently_of_refresh_rate() {
+    let mut voice = buadive_voice::VoiceUiState { partial_transcript: "earlier words".into(), ..Default::default() };
+    assert!(!mic_speaking(true, &voice));
+    voice.last_voice_frame = Some(Instant::now());
+    assert!(mic_speaking(true, &voice) && !mic_speaking(false, &voice));
+    let mut wave = SoundWave::default();
+    wave.advance(Some(&[1.; 16]), None, 0.032, false);
+    assert!(wave.bars[15] > 0.7);
+    wave.advance(None, None, 0.032, false);
+    let mut fast = SoundWave::default();
+    for _ in 0..4 { fast.advance(Some(&[1.; 16]), None, 0.008, false); }
+    for _ in 0..4 { fast.advance(None, None, 0.008, false); }
+    assert!((wave.bars[15] - fast.bars[15]).abs() < 0.001);
+    wave.advance(None, Some(0.8), 0.016, false);
+    assert!(wave.bars[15] > 0. && wave.bars[14] == 0.);
+    wave.advance(None, Some(0.), 0.016, false);
+    assert!(wave.bars[14] > 0.);
+    wave.advance(None, None, 0.016, false);
+    assert_eq!(wave.bars, [0.; 16]);
+}
+
 fn tick_notch_animation(hwnd: Window) {
-    {
+    let snapshot = {
         let mut guard = state_slot().lock();
         let Some(st) = guard.as_mut() else { return };
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
         let voice = st.shared.voice.ui_state();
-        #[cfg(unix)]
-        update_caption(st);
-        let live = live_status(st);
+        let live = st.shared.harness.status();
+        let on_screen = st.shared.config.read().shows_answers_on_screen();
+        update_caption(st, &live, on_screen);
+        let live = notch_status(live, on_screen);
         if live.running
             && !st.typing_active
             && !buadive_cursor::is_synthetic_escape_active()
@@ -1036,16 +1107,11 @@ fn tick_notch_animation(hwnd: Window) {
         }
         let output_active = compact_output_visible;
         let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-        #[cfg(target_os = "linux")]
-        let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-        #[cfg(not(target_os = "linux"))]
-        let speaking = listening
-            && (!voice.partial_transcript.trim().is_empty()
-                || voice.rms_level > 0.014
-                || st.wave.iter().any(|&v| v > 0.18));
+        let speaking = mic_speaking(listening, &voice);
+        let reading_aloud = st.shared.voice.speech_guard().is_speaking();
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
         let typing = st.typing_active || !st.draft.is_empty();
-        st.expanded = typing || mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
+        st.expanded = typing || reading_aloud || mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
         let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
         let rows = NotchRows {
             speech: &speech_str,
@@ -1059,7 +1125,7 @@ fn tick_notch_animation(hwnd: Window) {
             output: &live.output_text,
             reply_lines: &st.reply_lines,
             output_page: st.output_page,
-            reading_aloud: st.shared.voice.speech_guard().is_speaking(),
+            reading_aloud,
             monitoring: voice.monitoring,
             show_compact_output: compact && compact_output_visible,
             partial: voice.partial_transcript.trim(),
@@ -1094,12 +1160,11 @@ fn tick_notch_animation(hwnd: Window) {
         let lift_settled = st.motion.lift.advance(lift_target, dt, reduced);
         let settled = st.motion.advance(st.expanded, compact, target_extra, dt, reduced);
 
-        for (bar, level) in st.wave.iter_mut().zip(voice.waveform) {
-            *bar += (level - *bar) * (1.0 - (-22.0 * dt).exp());
-        }
+        let playback = reading_aloud.then(|| st.shared.voice.speech_guard().take_playback_level());
+        st.wave.advance(speaking.then_some(&voice.waveform), playback, dt, reduced);
 
         if settled && lift_settled {
-            let keep_ticking = st.typing_active || mic_feedback || live.running
+            let keep_ticking = st.typing_active || reading_aloud || mic_feedback || live.running
                 || listening
                 || cli_booting
                 || st.stop_flash_until.is_some_and(|u| Instant::now() < u);
@@ -1107,8 +1172,9 @@ fn tick_notch_animation(hwnd: Window) {
                 ensure_timer(hwnd, st, false);
             }
         }
-    }
-    render_and_present(hwnd);
+        (voice, live)
+    };
+    render_frame(hwnd, Some(snapshot));
 }
 
 fn resolve_speech_text(
@@ -1140,14 +1206,19 @@ fn flash_strength(since_start: f32, since_last: f32) -> f32 {
 }
 
 fn render_and_present(hwnd: Window) {
+    render_frame(hwnd, None);
+}
+
+fn render_frame(hwnd: Window, snapshot: Option<(buadive_voice::VoiceUiState, LiveStatus)>) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
+    let (voice, live) = snapshot.unwrap_or_else(|| (st.shared.voice.ui_state(), live_status(st)));
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
     #[cfg(windows)]
     {
         let cfg = st.shared.config.read();
-        platform::position_preferences(cfg.notch_position, cfg.notch_auto_avoid, st.shared.harness.status().running);
+        platform::position_preferences(cfg.notch_position, cfg.notch_auto_avoid, live.running);
     }
     let (hidden, floating, bottom) = {
         let cfg = st.shared.config.read();
@@ -1171,8 +1242,6 @@ fn render_and_present(hwnd: Window) {
     if !st.timer_running {
         st.motion.sync_idle_lift(floating);
     }
-    let voice = st.shared.voice.ui_state();
-    let live = live_status(st);
     let listening = st.shared.voice.is_listening();
     let active_provider = st.shared.config.read().provider.clone();
     let cli_startup = st
@@ -1187,13 +1256,7 @@ fn render_and_present(hwnd: Window) {
         st.dismissed_output_at,
     );
     let compact = st.motion.shows_compact();
-    #[cfg(target_os = "linux")]
-    let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-    #[cfg(not(target_os = "linux"))]
-    let speaking = listening
-        && (!voice.partial_transcript.trim().is_empty()
-            || voice.rms_level > 0.014
-            || st.wave.iter().any(|&v| v > 0.18));
+    let speaking = mic_speaking(listening, &voice);
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
     let (activity, tools) = if compact {
         live.compact_tool().unwrap_or((live.activity, ""))
@@ -1234,7 +1297,7 @@ fn render_and_present(hwnd: Window) {
     if let Some(frame) = paint_notch(
         st.motion,
         st.scale,
-        &st.wave,
+        &st.wave.bars,
         &rows,
         st.expanded_row,
         st.hovered_row,
@@ -1407,7 +1470,7 @@ fn paint_compact_notch(
     let sec = rows.seconds;
 
     let alpha_f = motion.compact_opacity();
-    paint_wave(&mut frame, motion, scale, wave, rows.listening, 1. - alpha_f);
+    paint_wave(&mut frame, motion, scale, wave, rows.listening || rows.reading_aloud, 1. - alpha_f);
     if alpha_f == 0. {
         return Some(frame);
     }
@@ -1423,8 +1486,11 @@ fn paint_compact_notch(
         ..Stroke::default()
     };
 
-    if !rows.typing_active && rows.draft.is_empty() {
-        match phase {
+    let talking = rows.speaking || rows.reading_aloud;
+    let composing = rows.typing_active || !rows.draft.is_empty();
+    // Keep the action label and live transcript even when speech owns the icon.
+    if !composing || talking {
+        match if talking { CompactPhase::Speaking } else { phase } {
         CompactPhase::StartingCli => {
             // Skydive sky-blue variable-arc boot ring (`keyframe::EaseInOutCubic`)
             paint.set_color(Color::from_rgba8(42, 52, 68, (190.0 * alpha_f) as u8));
@@ -1440,24 +1506,15 @@ fn paint_compact_notch(
             }
         }
         CompactPhase::Speaking => {
-            // Skydive 4-bar symmetric voice waveform (`Width="1.5"`, `CornerRadius="0.75"`, `Spacing="2.5"`)
-            let n = 4usize;
-            for i in 0..n {
-                let u = i as f32 / (n - 1) as f32;
-                let bell = 0.45 + 0.55 * (u * std::f32::consts::PI).sin();
-                let sample = wave[(i * 15) / (n - 1)];
-                let kf_p = kf_ping_pong(sec * 1.45 + i as f32 * 0.18);
-                let organic = ease(EaseInOutQuad, 0.20, 0.62, kf_p);
-                let level = (sample * 1.15).max(organic).min(1.0);
-                let bh = 3.0 + bell * level * 13.0;
-                let bx = gx0 + 7.0 + i as f32 * 4.0;
-                let by = cy - bh * 0.5;
-                let k = (level * bell).clamp(0.0, 1.0);
-                let r = (99.0 + 56.0 * k) as u8;
-                let g = (211.0 + 16.0 * k) as u8;
-                let b = (251.0) as u8;
+            // Newest sample in the center, earlier syllables moving toward the edges.
+            for i in 0..9usize {
+                let d = i.abs_diff(4);
+                let level = wave[15 - d * 2] * (1. - d as f32 * 0.14);
+                let h = 3. + 16. * level;
+                let x = gcx + (i as f32 - 4.) * 3.6 - 1.1;
+                let (r, g, b) = if rows.reading_aloud { (184, 167, 255) } else { (99, 211, 251) };
                 paint.set_color(Color::from_rgba8(r, g, b, alpha));
-                if let Some(bar) = rounded_rect(bx, by, 1.5, bh, 0.75) {
+                if let Some(bar) = rounded_rect(x, cy - h * 0.5, 2.2, h, 1.1) {
                     frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
                 }
             }
@@ -1613,7 +1670,7 @@ fn paint_compact_notch(
     for x in [14., 20.] { for y in [cy - 3., cy + 3.] {
         if let Some(dot) = PathBuilder::from_circle(x, y, 1.) { frame.fill_path(&dot, &paint, FillRule::Winding, transform, None); }
     }}
-    let text_x = if rows.typing_active || !rows.draft.is_empty() { 40.0 } else { 74.0 };
+    let text_x = if composing && !talking { 40.0 } else { 74.0 };
     let max_text_w = (text_right - text_x).max(40.0) * scale;
     let face_bold = bold.or(regular);
     let face_reg = regular.or(bold);
@@ -1891,7 +1948,7 @@ fn paint_wave(
     let transform = Transform::from_scale(scale, scale);
     for (i, &sample) in wave.iter().enumerate() {
         let u = i as f32 / (wave.len() - 1) as f32;
-        let amp = if listening { sample } else { sample * 0.25 };
+        let amp = if listening { sample } else { 0. };
         let height = 2.2 + t * (2.2 + amp * 13.5) * (u * std::f32::consts::PI).sin();
         let x = 40. + i as f32 * (2.8 + t * 0.35);
         let y = motion.header_y() - height * 0.5;
@@ -1937,7 +1994,7 @@ fn paint_notch(
     let mut paint = Paint::default();
     let transform = Transform::from_scale(scale, scale);
 
-    paint_wave(&mut frame, motion, scale, wave, rows.listening, 1.);
+    paint_wave(&mut frame, motion, scale, wave, rows.listening || rows.reading_aloud, 1.);
     if motion.detail.value <= 0.58 {
         return Some(frame);
     }
@@ -2359,6 +2416,26 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         flash: Some(("Clicking Search", 1.0)),
         ..base
     };
+    // Speaking during a tool or while typing still paints the meter in the
+    // icon slot, without changing the status label or drawing over the text.
+    let mut motion = NotchMotion::default();
+    motion.advance(true, true, 0., 0., true);
+    for editing in [false, true] {
+        let talking = NotchRows { speaking: true, typing_active: editing, ..acting };
+        let render = |level: f32| paint_compact_notch(
+            motion, 1., &[level; 16], &talking, false, false, false, None, None,
+        ).unwrap();
+        let (low, high) = (render(0.), render(1.));
+        let mut changed = 0;
+        for (i, (a, b)) in low.pixels().iter().zip(high.pixels()).enumerate() {
+            if a != b {
+                assert!((35..70).contains(&(i % high.width() as usize)));
+                changed += 1;
+            }
+        }
+        assert!(changed > 40);
+        assert_eq!(resolve_compact_phase(&talking).1, "Clicking Search");
+    }
     let (p, lbl, sub) = resolve_compact_phase(&acting);
     assert!(p == CompactPhase::Acting && lbl == "Clicking Search" && sub.is_empty());
     let reading = NotchRows { running: true, activity: Activity::Reading, tools: "Capturing screen", ..base };
