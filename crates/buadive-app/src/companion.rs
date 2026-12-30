@@ -872,11 +872,22 @@ impl CompanionState {
             || self.voice_ui.backend_label.contains("0.6.");
         let runtime_ready = dll_path.is_file()
             && vad_path.is_file()
-            && (model != SpeechModel::Cohere2Nano || dll_supports_cohere2);
+            && ((model != SpeechModel::Cohere2Nano && !model.vietnamese_enhanced()) || dll_supports_cohere2);
+        #[cfg(windows)]
+        let speech_dll = dll_path.to_owned();
         self.installing = Some(0);
         self.setup_error = None;
         deps.runtime.spawn(async move {
-            let result = if runtime_ready {
+            let result = if runtime_ready && model.vietnamese_enhanced() {
+                #[cfg(windows)]
+                { async {
+                    let dir = crate::install::models_folder()?;
+                    let path = crate::install::prepare_vietnamese(dir, speech_dll, model).await?;
+                    Ok::<_, anyhow::Error>((None, Some(path)))
+                }.await }
+                #[cfg(not(windows))]
+                { unreachable!() }
+            } else if runtime_ready {
                 let p = crate::install::download_model(model, |percent| {
                     handle.update(move |s, _| { s.installing = Some(percent); });
                 }).await;

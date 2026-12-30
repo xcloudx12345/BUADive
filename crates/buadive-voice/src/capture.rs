@@ -980,6 +980,8 @@ fn run_continuous_listening(
                     });
                     #[cfg(not(target_os = "linux"))]
                     let steering = !blocked;
+                    #[cfg(windows)]
+                    let steering = steering && !matches!(buadive_core::vietnamese_command(trimmed), Some("stop" | "cancel"));
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
                     // exclusively to the confirm prompt without launching a separate agent task.
@@ -1495,8 +1497,14 @@ fn interrupted_navigation_seals_the_clause_once_unless_stopped() {
     assert!(rx.try_recv().is_err());
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use self::is_cancel_command as is_immediate_stop;
+
+// A single provisional “hủy” could still grow into “hủy đơn hàng”.
+#[cfg(windows)]
+fn is_immediate_stop(text: &str) -> bool {
+    buadive_core::vietnamese_command(text).is_none() && is_cancel_command(text)
+}
 
 #[cfg(target_os = "linux")]
 fn is_immediate_stop(text: &str) -> bool {
@@ -1567,7 +1575,20 @@ fn standby_allows_only_scoped_controls() {
     assert_eq!(monitor_action(request, true, || true), Wake("what does this mean?".into()));
 }
 
+#[cfg(windows)]
+#[test]
+fn vietnamese_stop_requires_a_complete_command() {
+    for text in ["DỪNG LẠI!", "Huỷ tác vụ nhé.", "Hủy!", "Dung lai."] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Đừng dừng lại", "Dừng nhạc", "Hủy đơn hàng", "Gõ dừng lại", "Dung", "Huy"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
 fn is_cancel_command(text: &str) -> bool {
+    #[cfg(windows)]
+    if matches!(buadive_core::vietnamese_command(text), Some("stop" | "cancel")) { return true; }
     let clean: String = text
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())

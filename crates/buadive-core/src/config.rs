@@ -404,24 +404,36 @@ pub enum SpeechModel {
     Qwen3Asr,
     WhisperUrdu,
     ParakeetUltra,
+    #[cfg(windows)]
+    CohereNanoVi,
+    #[cfg(windows)]
+    QwenAsrVi,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 6 + 2 * cfg!(windows) as usize] = [
         Self::Cohere2Nano,
         Self::Moonshine,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::ParakeetUltra,
+        #[cfg(windows)]
+        Self::CohereNanoVi,
+        #[cfg(windows)]
+        Self::QwenAsrVi,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 5] = [
+    pub const PRIMARY: [Self; 5 + 2 * cfg!(windows) as usize] = [
         Self::Cohere2Nano,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::ParakeetUltra,
+        #[cfg(windows)]
+        Self::CohereNanoVi,
+        #[cfg(windows)]
+        Self::QwenAsrVi,
     ];
     /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
     pub const LEGACY: [Self; 1] = [Self::Moonshine];
@@ -432,6 +444,10 @@ impl SpeechModel {
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+        #[cfg(windows)]
+        for model in [Self::CohereNanoVi, Self::QwenAsrVi] {
+            if name.eq_ignore_ascii_case(model.file_name()) { return model; }
+        }
         if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
             Self::WhisperUrdu
         } else if name.contains("cohere") {
@@ -451,6 +467,10 @@ impl SpeechModel {
 
     pub fn label(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "AGUSR Cohere Nano VI",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Qwen3-ASR Enhanced VI",
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
@@ -462,6 +482,10 @@ impl SpeechModel {
 
     pub fn language_summary(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "Vietnamese + English",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Vietnamese + English",
             Self::Cohere2Nano => "14 languages",
             Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
@@ -473,6 +497,10 @@ impl SpeechModel {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "Cohere 2 Nano · Việt Enhanced",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Qwen3-ASR 0.6B · Việt Enhanced",
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
             Self::Moonshine => "Moonshine Medium (English)",
             Self::GigaAm => "GigaAM v4 (Russian + English)",
@@ -484,6 +512,10 @@ impl SpeechModel {
 
     pub fn languages(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "AGUSR Cohere VI",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "hynt Qwen3 VI",
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
@@ -495,6 +527,10 @@ impl SpeechModel {
 
     pub fn quant_label(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "BF16",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "BF16",
             Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu => "Q5_K_M",
             Self::Moonshine | Self::GigaAm => "Q8_0",
@@ -503,6 +539,10 @@ impl SpeechModel {
 
     pub fn file_name(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "cohere-transcribe-2.0-nano-AGUSR-vi-en-BF16.gguf",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Qwen3-ASR-Enhanced-0.6B-vi-BF16.gguf",
             Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
@@ -512,11 +552,18 @@ impl SpeechModel {
         }
     }
 
+    pub fn vietnamese_enhanced(self) -> bool {
+        #[cfg(windows)]
+        { matches!(self, Self::CohereNanoVi | Self::QwenAsrVi) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     pub fn installed_path(self) -> Option<String> {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra => {
+            _ => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()

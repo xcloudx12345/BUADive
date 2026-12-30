@@ -33,8 +33,35 @@ pub use trace::{
 
 pub use uuid::Uuid;
 
-/// The English phrase the local matchers know for a Russian, Arabic, Indonesian, Romanian or French one.
+/// Match complete commands only. Keep the original spelling for dictation and model input.
+#[cfg(windows)]
+pub fn vietnamese_command(raw: &str) -> Option<&'static str> {
+    let normalized = raw.trim().trim_end_matches(['.', '!', '?', ',', '…']).to_lowercase();
+    let words = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = words.strip_prefix("hãy ").unwrap_or(&words);
+    let text = text.strip_suffix(" nhé").unwrap_or(text);
+    Some(match text {
+        "dừng" | "dừng lại" | "dừng ngay" | "dừng tác vụ" | "dung lai" => "stop",
+        "hủy" | "huỷ" | "hủy tác vụ" | "huỷ tác vụ" | "huy tac vu" => "cancel",
+        "chờ chút" | "đợi một chút" | "khoan đã" => "wait",
+        "cuộn lên" | "cuon len" | "kéo lên" => "scroll up",
+        "cuộn xuống" | "cuon xuong" | "kéo xuống" => "scroll down",
+        "tab mới" | "mở tab mới" | "mo tab moi" => "new tab",
+        "tab tiếp theo" => "next tab",
+        "tab trước" => "previous tab",
+        "mở máy tính" | "mo may tinh" => "open calculator",
+        "mở cài đặt" | "mo cai dat" => "open settings",
+        "mở notepad" | "mo notepad" => "open notepad",
+        "mở youtube" | "mở you tube" | "mo youtube" => "open youtube",
+        "mở github" | "mở git hub" | "mo github" => "open github",
+        _ => return None,
+    })
+}
+
+/// English equivalent for the local command matchers.
 pub fn to_english(raw: &str) -> Option<String> {
+    #[cfg(windows)]
+    if let Some(command) = vietnamese_command(raw) { return Some(command.to_owned()); }
     russian::interpret(raw)
         .or_else(|| arabic::interpret(raw))
         .or_else(|| indonesian::command(raw).map(Into::into))

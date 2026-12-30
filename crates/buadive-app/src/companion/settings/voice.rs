@@ -82,6 +82,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
             .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
             .child(super::super::welcome::speech_options(s, k, "seg-speech-model", stack))
+            .children(s.speech_model.vietnamese_enhanced().then(|| field_label(
+                "Ưu tiên tiếng Việt, giữ nguyên nội dung đọc chính tả. Cài lần đầu cần kết nối mạng và vài GB trống để chuyển sang GGUF."
+            )))
             .child(legacy_speech)
             .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
                 toggle_row(

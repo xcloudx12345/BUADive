@@ -6,6 +6,10 @@ pub(super) fn speech_label(model: SpeechModel) -> &'static str {
 
 pub(super) fn speech_help(model: SpeechModel) -> &'static str {
     match model {
+        #[cfg(windows)]
+        SpeechModel::CohereNanoVi => "AGUSR · Cohere Transcribe 2 Nano · Tiếng Việt + English",
+        #[cfg(windows)]
+        SpeechModel::QwenAsrVi => "hynt · Qwen3-ASR Enhanced 0.6B · Tiếng Việt + English",
         SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
         SpeechModel::GigaAm => "Russian + English, runs locally",
         SpeechModel::Qwen3Asr => "Indonesian + English, runs locally",
@@ -144,7 +148,7 @@ pub(super) fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
             .justify_between()
             .gap(12.0)
             .child(
-                text(format!("Installing {model} · {p}%"))
+                text(if s.speech_model.vietnamese_enhanced() { format!("Preparing {model} · download and conversion may take several minutes…") } else { format!("Installing {model} · {p}%") })
                     .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
@@ -177,8 +181,12 @@ pub(super) fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                         text(
                             s.setup_error
                                 .clone()
-                                .unwrap_or_else(|| format!("{} speech recognition on this computer ({} MB).",
-                                    s.speech_model.language_summary(), crate::install::download_mb(s.speech_model, true))),
+                                .unwrap_or_else(|| if s.speech_model.vietnamese_enhanced() {
+                                    "Downloads and converts locally. Allow several GB for the model and conversion tools.".into()
+                                } else {
+                                    format!("{} speech recognition on this computer ({} MB).",
+                                        s.speech_model.language_summary(), crate::install::download_mb(s.speech_model, true))
+                                }),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
                         .color(text_muted())
@@ -239,6 +247,9 @@ pub(super) fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
     let model = s.speech_model.label();
     if let Some(p) = s.installing {
+        if s.speech_model.vietnamese_enhanced() {
+            return panel.child(field_label("Downloading and converting Vietnamese speech files…"));
+        }
         return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
             .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
                 .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
@@ -280,6 +291,8 @@ pub(super) fn voice_setup(s: &CompanionState, k: &Kit) -> El {
         && std::path::Path::new(&s.cfg_snapshot.voice.vad_model_path).is_file();
     let label = if s.setup_error.is_some() {
         format!("Retry {model} download")
+    } else if s.speech_model.vietnamese_enhanced() {
+        format!("Install {model} · several GB")
     } else {
         format!("Download  ·  {} MB", crate::install::download_mb(s.speech_model, runtime_ready))
     };

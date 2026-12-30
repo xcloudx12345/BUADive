@@ -163,6 +163,14 @@ Open **Settings → Voice → Speech model** and pick **GigaAM (RU+EN)**. BUA Di
 
 Pick **Qwen3 (ID+EN)** in the same place. BUA Dive downloads [Qwen3-ASR 0.6B](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (562 MiB, Apache-2.0) and checks its SHA-256 hash. It needs more CPU than the other models, so live text appears later on a slow PC. “Berhenti”, “Stop dulu”, “Hentikan” and “Batal” cancel the task without a model turn, and “Batalkan” drops the current task. Other Indonesian commands go to your provider in your original words.
 
+### Tiếng Việt trên Windows
+
+Vào **Settings → Voice → Speech recognition** và chọn **Cohere 2 Nano · Việt Enhanced** ([AGUSR](https://huggingface.co/agutuyen/AGUSR-cohere-transcribe-2-nano-vi-en)) hoặc **Qwen3-ASR 0.6B · Việt Enhanced** ([hynt](https://huggingface.co/hynt/Qwen3-ASR-Enhanced-0.6B)). Nhấn **Install**. Hai lựa chọn này ưu tiên tiếng Việt và lưu thành tệp GGUF riêng. Bạn có thể chọn lại model gốc bất cứ lúc nào để tự nhận diện ngôn ngữ.
+
+Lần đầu cài cần Internet, vài GB dung lượng trống và có thể mất vài phút. Ứng dụng tải uv, môi trường Python riêng, thư viện chuyển đổi và trọng số đã kiểm tra SHA-256. Bản Cohere dùng thêm tệp BF16 chính thức để giữ đúng bộ từ và tham số xử lý âm thanh. Máy chuyển đổi và nhận giọng nói cục bộ. Model chỉ được kích hoạt sau khi thư viện nhận dạng mở tệp thành công.
+
+Thử “Mở máy tính”, “Cuộn xuống”, “Dừng lại” hoặc “Trả lời ở góc dưới bên phải”. Dùng “Gõ …” để giữ nguyên nội dung đọc chính tả khi sửa tên ứng dụng tự động.
+
 ### Speak Romanian
 
 Pick **Romanian + 24 European** under **Speech recognition** in the voice settings. BUA Dive downloads [Parakeet Ultra](https://huggingface.co/handy-computer/parakeet-ultra-gguf) by Moondream (463 MiB, CC-BY-4.0) and checks its SHA-256 hash. It detects the language itself, so you can switch between Romanian and English. Stop, scrolling, tab control and opening common apps also work in Romanian without a model turn, with or without diacritics: “Oprește”, “Derulează în jos”, “Închide tabul”, “Deschide calculatorul”. “Anulează” drops the current task. Buttons such as “Trimite”, “Șterge” and “Plătește” ask for confirmation, and you can answer “Da” or “Nu”. The model sometimes writes short Romanian words in another alphabet (“Стоп” for “Stop”). If you speak only Romanian and English, turn on **Romanian speech (Română)** below the model list to get Romanian letters. The provider receives your original words.

@@ -107,7 +107,8 @@ impl ContextSpeechCorrector {
 
         // Never touch anything containing credential markers.
         let low_full = original.to_ascii_lowercase();
-        if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code"]
+        if (cfg!(windows) && vietnamese_literal(&original))
+            || ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code"]
             .iter()
             .any(|kw| low_full.contains(kw))
             || ["пароль", "пин-код", "код подтверждения", "секретный код", "kata sandi", "kode verifikasi"]
@@ -247,6 +248,23 @@ fn has_quote_before(s: &str, idx: usize) -> bool {
             !(before && after)
         })
     }
+}
+
+fn vietnamese_literal(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["mật khẩu", "mã xác minh", "mã xác nhận", "mã bảo mật", "mã pin", "khóa api", "khoá api",
+     "gõ ", "nhập ", "viết ", "soạn ", "nhắn ", "đọc chính tả ", "bình luận ", "trả lời "]
+        .iter().any(|marker| find_word_boundary_marker(&lower, marker).is_some())
+}
+
+#[cfg(windows)]
+#[test]
+fn vietnamese_dictation_keeps_accents_spacing_and_literal_brands() {
+    let corrector = ContextSpeechCorrector::new();
+    for phrase in ["Gõ git hub  tiếng Việt", "Nhập mật khẩu you tube", "Viết code x", "Trả lời anh ấy git hub"] {
+        assert_eq!(corrector.correct_with(phrase, false).corrected, phrase);
+    }
+    assert_eq!(corrector.correct_with("Mở git hub", false).corrected, "Mở GitHub");
 }
 
 /// Inserts a missing space when ASR glues a lowercase command verb directly onto a Capitalized
