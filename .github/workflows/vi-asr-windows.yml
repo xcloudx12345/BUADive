@@ -1,0 +1,25 @@
+name: Windows Vietnamese ASR conversion
+on:
+  push:
+    branches: [feat/notch-text-and-smart-position]
+    paths: [scripts/prepare-vietnamese.py, .github/workflows/vi-asr-windows.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  convert:
+    name: Windows GGUF (${{ matrix.model }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [cohere, qwen]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare converter
+        run: python -m pip install uv
+      - name: Verify offline model conversion
+        run: uv run --no-config --python 3.12 --script scripts/prepare-vietnamese.py ${{ matrix.model }} test.gguf
