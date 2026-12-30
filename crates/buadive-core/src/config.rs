@@ -1380,6 +1380,25 @@ mod tests {
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn vietnamese_models_are_opt_in_and_keep_separate_files() {
+        use SpeechModel as M;
+        assert_eq!(M::default(), M::Cohere2Nano);
+        assert_eq!(M::LEGACY, [M::Moonshine]);
+        for original in [M::Cohere2Nano, M::GigaAm, M::Qwen3Asr, M::WhisperUrdu, M::ParakeetUltra] {
+            assert!(M::PRIMARY.contains(&original));
+            assert!(!original.vietnamese_enhanced());
+        }
+        for enhanced in [M::CohereNanoVi, M::QwenAsrVi] {
+            assert!(M::PRIMARY.contains(&enhanced));
+            assert!(enhanced.vietnamese_enhanced());
+            assert!(M::ALL.into_iter().filter(|m| *m != enhanced).all(|m| {
+                !m.file_name().eq_ignore_ascii_case(enhanced.file_name())
+            }));
+        }
+    }
+
     #[test]
     fn speech_model_follows_the_configured_file() {
         for model in SpeechModel::ALL {

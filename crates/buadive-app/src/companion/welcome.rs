@@ -19,12 +19,15 @@ pub(super) fn speech_help(model: SpeechModel) -> &'static str {
     }
 }
 
-pub(super) fn speech_options(s: &CompanionState, k: &Kit, id: &'static str, compact: bool) -> El {
+pub(super) fn speech_options(
+    s: &CompanionState, k: &Kit, id: &'static str, compact: bool,
+    models: impl IntoIterator<Item = SpeechModel>,
+) -> El {
     let mut choices = row().key(id).w_full().flex_wrap().gap(6.);
     if compact || s.setup_page.is_some() {
         choices = choices.justify_center();
     }
-    for model in SpeechModel::PRIMARY {
+    for model in models {
         let skin = if model == s.speech_model { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
         choices = choices.child(Button::new(speech_label(model)).help(speech_help(model))
             .control_size(ControlSize::Regular).variant(skin)
@@ -67,7 +70,7 @@ pub(super) fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f3
                 .child(note("Your chosen model receives commands and screen context."))
                 .child(el().h(6.))
                 .child(
-                    speech_options(s, k, "welcome-speech-model", small),
+                    speech_options(s, k, "welcome-speech-model", small, SpeechModel::PRIMARY),
                 )
                 .child(el().h(6.))
                 .child(voice_setup(s, k))
@@ -152,14 +155,14 @@ pub(super) fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                     .font(inter_style(12.0, 500.0).lh(15.0))
                     .color(text_primary()),
             )
-            .child(
+            .children((!s.speech_model.vietnamese_enhanced()).then(||
                 row()
                     .w(160.0)
                     .h(5.0)
                     .radius(2.5)
                     .fill(bg_hover())
-                    .child(el().w(1.6 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
-            )
+                    .child(el().w(1.6 * p as f32).h(5.0).radius(2.5).fill(text_primary()))
+            ))
     } else {
         row()
             .w_full()

@@ -20,9 +20,16 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare converter
-        run: python -m pip install uv
+        shell: pwsh
+        run: |
+          $source = Get-Content crates/buadive-app/src/install.rs -Raw
+          if ($source -notmatch '(https://github.com/astral-sh/uv/releases/download/[^"]+zip)",\s*(\d+),\s*"([0-9a-f]{64})"') { throw 'Missing uv pin' }
+          $url, $size, $digest = $Matches[1], [long]$Matches[2], $Matches[3]
+          Invoke-WebRequest $url -OutFile uv.zip
+          if ((Get-Item uv.zip).Length -ne $size -or (Get-FileHash uv.zip).Hash -ne $digest) { throw 'Unexpected uv archive' }
+          Expand-Archive uv.zip -DestinationPath converter
       - name: Convert pinned model
-        run: uv run --no-config --python 3.12 --script scripts/prepare-vietnamese.py ${{ matrix.model }} test.gguf
+        run: .\converter\uv.exe run --no-config --python 3.12 --script scripts/prepare-vietnamese.py ${{ matrix.model }} test.gguf
       - name: Load the GGUF with the Windows speech runtime and decode with the Vietnamese language tag
         shell: pwsh
         run: |
@@ -31,7 +38,22 @@ jobs:
           if ((Get-FileHash speech.zip).Hash -ne '962831b15077339d2b2fbf3a70d8ade163e67941577f5ffbee3797e5a7d20d4f') { throw 'Unexpected speech runtime' }
           Expand-Archive speech.zip -DestinationPath runtime
           @'
-          import ctypes as c, os, pathlib
+          import array, ctypes as c, io, os, pathlib, re, unicodedata, wave
+          from difflib import SequenceMatcher
+          from urllib.request import urlopen
+
+          # Google FLEURS vi_vn test split (CC BY 4.0), via transcribe.cpp samples/README.md.
+          prefix = 'https://raw.githubusercontent.com/handy-computer/transcribe.cpp/fcdf11ce393741db1bf7a84c9d3b6d74c6684866/samples/'
+          tsv = 'https://huggingface.co/datasets/google/fleurs/resolve/main/data/vi_vn/test.tsv'
+          try:
+              with urlopen(tsv, timeout=60) as response:
+                  rows = response.read().decode('utf-8').splitlines()
+          except OSError as exc:
+              print(f'::warning::FLEURS references unavailable ({exc}). Checking Vietnamese output only.')
+              rows = []
+          def words(value):
+              return re.findall(r'\w+', unicodedata.normalize('NFC', value.casefold()))
+
           dll = next(pathlib.Path('runtime').resolve().rglob('transcribe.dll'))
           handle = os.add_dll_directory(str(dll.parent))
           lib = c.CDLL(str(dll))
@@ -44,6 +66,7 @@ jobs:
           c.c_int.from_buffer(session, 8).value = 2
           lang = c.create_string_buffer(b'vi')
           c.c_void_p.from_buffer(params, 32).value = c.addressof(lang)
+          lib.transcribe_full_text.restype = c.c_char_p
           ptr = c.c_void_p()
           rc = lib.transcribe_open(b'test.gguf', model, session, c.byref(ptr))
           if rc or not ptr.value: raise RuntimeError(f'open {rc}')
@@ -51,6 +74,24 @@ jobs:
               pcm = (c.c_float * 16000)()
               rc = lib.transcribe_run(ptr, pcm, len(pcm), params)
               if rc: raise RuntimeError(f'decode {rc}')
+              for clip, uid in [('vi-short.wav', '9897090359729012443'), ('vi-long.wav', '16802725889904809484')]:
+                  reference = next((row.split('\t')[2] for row in rows if uid in row), None)
+                  with urlopen(prefix + clip, timeout=60) as response, wave.open(io.BytesIO(response.read())) as audio:
+                      assert (audio.getnchannels(), audio.getframerate(), audio.getsampwidth()) == (1, 16000, 2)
+                      samples = array.array('h', audio.readframes(audio.getnframes()))
+                  pcm = (c.c_float * len(samples))(*(x / 32768.0 for x in samples))
+                  rc = lib.transcribe_run(ptr, pcm, len(pcm), params)
+                  if rc: raise RuntimeError(f'{clip} decode {rc}')
+                  result = (lib.transcribe_full_text(ptr) or b'').decode('utf-8')
+                  if len(words(result)) < 5 or not re.search(r'[\u1ea0-\u1ef9\u0110\u0111]', result):
+                      raise RuntimeError(f'{clip} missing Vietnamese transcript')
+                  print(f'{clip} produced {len(words(result))} words with Vietnamese diacritics', flush=True)
+                  if not reference:
+                      print(f'::warning::No reference for {uid}')
+                      continue
+                  similarity = SequenceMatcher(None, words(reference), words(result), autojunk=False).ratio()
+                  print(f'{clip} word sequence similarity {similarity:.3f}', flush=True)
+                  if similarity < 0.50: raise RuntimeError(f'{clip} transcript mismatch')
           finally:
               lib.transcribe_close(ptr)
           '@ | python -
