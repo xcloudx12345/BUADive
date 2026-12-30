@@ -121,7 +121,8 @@ fn pinned(screen: Screen, text: &str, [px, py]: [u8; 2]) -> Option<(Spot, usize)
     if limit <= 0. { return None; }
     let font = inter(true);
     let lines = wrap(text, font, limit);
-    let room = lines.len();
+    let capacity = (((h - margin * 2) as f32 - EDGE * 2.) / LINE).floor() as usize;
+    let room = lines.len().min(capacity);
     if room == 0 { return None; }
     let width = lines.iter().map(|l| measure_text(l, SIZE, font)).fold(1.0_f32, f32::max).ceil().min(limit);
     let (pw, ph) = size(width, room);
@@ -129,6 +130,17 @@ fn pinned(screen: Screen, text: &str, [px, py]: [u8; 2]) -> Option<(Spot, usize)
     let x = left + margin + offset(px, w - 2 * margin - pw.ceil() as i32);
     let y = top + margin + offset(py, h - 2 * margin - ph.ceil() as i32);
     Some((Spot { x, y, width, light: false, busy: true }, room))
+}
+
+fn displayed_lines(text: &str, spot: Spot, room: usize) -> Vec<String> {
+    let mut lines = wrap(text, inter(true), spot.width);
+    if lines.len() > room {
+        lines.truncate(room);
+        if let Some(last) = lines.last_mut() {
+            *last = format!("{}…", crate::typography::fit(last, SIZE, inter(true), spot.width - SIZE).trim_end_matches('…'));
+        }
+    }
+    lines
 }
 
 fn locate_reply(screen: Screen, text: &str, arriving: bool, at: Position, locate: Locator) -> Option<(Spot, usize)> {
@@ -150,6 +162,11 @@ fn pinned_replies_respect_corners_scale_and_negative_origins() {
         assert!(y + (h * screen.units()).ceil() as i32 <= 0);
         if pos == [100, 100] { assert!(x > -400 && y > -160); }
     }
+    let small = Screen { bounds: (0, 0, 320, 160), scale: 1. };
+    let long = "several words that need wrapping ".repeat(80);
+    let (spot, room) = pinned(small, &long, [50, 100]).unwrap();
+    assert!(spot.y + size(spot.width, room).1 as i32 <= 160);
+    assert!(displayed_lines(&long, spot, room).last().unwrap().ends_with('…'));
     let mut shown = Shown::on_screen("One".into(), None, screen, Some([100, 100]), place).unwrap();
     let y = shown.spot.y;
     shown.update("One\nTwo".into(), Some(Duration::from_secs(8)));
@@ -202,7 +219,7 @@ impl Shown {
         let (spot, room) = locate_reply(screen, &text, stay.is_none(), at, locate)?;
         let now = Instant::now();
         Some(Self {
-            lines: wrap(&text, inter(true), spot.width),
+            lines: displayed_lines(&text, spot, room),
             pixmap: blank(spot.width, room, screen.scale)?,
             at, screen, followed: now,
             text, spot, stay, room, words: 0, wrote: now, unsettled: false, checked: now, since: now, end: None,
@@ -214,7 +231,7 @@ impl Shown {
         if screen == self.screen { return false; }
         let Some((spot, room)) = locate_reply(screen, &self.text, self.stay.is_none(), self.at, locate) else { return false };
         let Some(mut pixmap) = blank(spot.width, room, screen.scale) else { return false };
-        let lines = wrap(&self.text, inter(true), spot.width);
+        let lines = displayed_lines(&self.text, spot, room);
         draw(&mut pixmap, &lines, 0..self.words, spot);
         self.screen = screen;
         self.spot = spot;
@@ -229,10 +246,12 @@ impl Shown {
     fn update(&mut self, text: String, stay: Option<Duration>) {
         if let Some(pos) = self.at {
             let Some((spot, room)) = pinned(self.screen, &text, pos) else { return };
-            self.lines = wrap(&text, inter(true), spot.width);
+            let lines = displayed_lines(&text, spot, room);
+            let repaint = spot.width != self.spot.width || room != self.room || !continues(&self.lines, &lines);
+            self.lines = lines;
             (self.text, self.spot, self.room, self.stay, self.end) = (text, spot, room, stay, None);
             self.words = self.words.min(self.total());
-            self.redraw();
+            if repaint { self.redraw(); }
             return;
         }
         let lines = wrap(&text, inter(true), self.spot.width);
@@ -338,8 +357,10 @@ fn run(rx: mpsc::Receiver<Message>) {
             } else {
                 match &mut shown {
                     Some(s) if s.stay.is_none() && s.at == at => {
-                        s.update(text, stay);
-                        updated = true;
+                        if stay.is_some() || s.text != text {
+                            s.update(text, stay);
+                            updated = true;
+                        }
                     }
                     _ => {
                         hide(&mut visible);

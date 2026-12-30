@@ -472,7 +472,6 @@ fn update_caption(st: &mut NotchWindowState, live: &LiveStatus, on: bool) {
         None => buadive_cursor::clear_caption(),
     }
 }
-}
 
 /// Returns whether the agent's latest output should be shown in the compact output drawer.
 /// Stays visible once emitted until the user clicks Hide (or Stop); any newer output automatically
