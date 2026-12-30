@@ -416,11 +416,16 @@ fn toggle_notch_mode(hwnd: Window) {
 /// Dismiss only this reply. The next reply has a different timestamp.
 pub fn dismiss_output() {
     if let Some(st) = state_slot().lock().as_mut() {
-        st.dismissed_output_at = st.shared.harness.status().output_updated_at;
-        if st.caption.take().is_some() || !st.drafted.is_empty() {
-            st.drafted.clear();
-            buadive_cursor::clear_caption();
+        #[cfg(windows)]
+        {
+            st.dismissed_output_at = st.shared.harness.status().output_updated_at;
+            if st.caption.take().is_some() || !st.drafted.is_empty() {
+                st.drafted.clear();
+                buadive_cursor::clear_caption();
+            }
         }
+        #[cfg(unix)]
+        { st.dismissed_output_at = live_status(st).output_updated_at; }
         st.hovered_hide = false;
         st.expanded_row = None;
     }
@@ -442,6 +447,7 @@ fn live_status(st: &NotchWindowState) -> LiveStatus {
 fn notch_status(mut live: LiveStatus, on_screen: bool) -> LiveStatus {
     if on_screen {
         live.output_updated_at = None;
+        #[cfg(windows)]
         live.output_text.clear();
     }
     live
@@ -461,7 +467,7 @@ fn update_caption(st: &mut NotchWindowState, live: &LiveStatus, on: bool) {
     }
     let text = live.output_text.trim();
     let latest = live.output_updated_at.filter(|at| {
-        on && !text.is_empty() && !live.output_quiet && Some(*at) != st.dismissed_output_at
+        on && !text.is_empty() && !live.output_quiet && (!cfg!(windows) || Some(*at) != st.dismissed_output_at)
     });
     if latest == st.caption && st.drafted.is_empty() { return; }
     let new = latest.filter(|_| latest != st.caption);
@@ -994,19 +1000,33 @@ fn reveal(progress: f32, start: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-/// The transcript can outlive the audio by several seconds.
-fn mic_speaking(listening: bool, voice: &buadive_voice::VoiceUiState) -> bool {
-    listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(260))
+/// Windows and Linux have a VAD timestamp. A transcript can outlive the audio.
+fn mic_speaking(listening: bool, voice: &buadive_voice::VoiceUiState, _bars: &[f32; 16]) -> bool {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let hold = Duration::from_millis(if cfg!(windows) { 260 } else { 250 });
+        listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < hold)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        listening && (!voice.partial_transcript.trim().is_empty()
+            || voice.rms_level > 0.014
+            || _bars.iter().any(|&v| v > 0.18))
+    }
 }
 
 #[derive(Default)]
 struct SoundWave {
     bars: [f32; 16],
+    #[cfg(windows)]
     playback: [f32; 16],
+    #[cfg(windows)]
     elapsed: f32,
+    #[cfg(windows)]
     reading: bool,
 }
 
+#[cfg(windows)]
 impl SoundWave {
     fn advance(&mut self, mic: Option<&[f32; 16]>, playback: Option<f32>, dt: f32, reduced: bool) {
         if self.reading != playback.is_some() {
@@ -1037,12 +1057,13 @@ impl SoundWave {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn voice_meter_tracks_audio_and_decays_independently_of_refresh_rate() {
     let mut voice = buadive_voice::VoiceUiState { partial_transcript: "earlier words".into(), ..Default::default() };
-    assert!(!mic_speaking(true, &voice));
+    assert!(!mic_speaking(true, &voice, &[0.; 16]));
     voice.last_voice_frame = Some(Instant::now());
-    assert!(mic_speaking(true, &voice) && !mic_speaking(false, &voice));
+    assert!(mic_speaking(true, &voice, &[0.; 16]) && !mic_speaking(false, &voice, &[0.; 16]));
     let mut wave = SoundWave::default();
     wave.advance(Some(&[1.; 16]), None, 0.032, false);
     assert!(wave.bars[15] > 0.7);
@@ -1106,11 +1127,11 @@ fn tick_notch_animation(hwnd: Window) {
         }
         let output_active = compact_output_visible;
         let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
-        let speaking = mic_speaking(listening, &voice);
+        let speaking = mic_speaking(listening, &voice, &st.wave.bars);
         let reading_aloud = st.shared.voice.speech_guard().is_speaking();
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
         let typing = st.typing_active || !st.draft.is_empty();
-        st.expanded = typing || reading_aloud || mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
+        st.expanded = typing || (cfg!(windows) && reading_aloud) || mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
         let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
         let rows = NotchRows {
             speech: &speech_str,
@@ -1159,11 +1180,18 @@ fn tick_notch_animation(hwnd: Window) {
         let lift_settled = st.motion.lift.advance(lift_target, dt, reduced);
         let settled = st.motion.advance(st.expanded, compact, target_extra, dt, reduced);
 
-        let playback = reading_aloud.then(|| st.shared.voice.speech_guard().take_playback_level());
-        st.wave.advance(speaking.then_some(&voice.waveform), playback, dt, reduced);
+        #[cfg(windows)]
+        {
+            let playback = reading_aloud.then(|| st.shared.voice.speech_guard().take_playback_level());
+            st.wave.advance(speaking.then_some(&voice.waveform), playback, dt, reduced);
+        }
+        #[cfg(unix)]
+        for (bar, level) in st.wave.bars.iter_mut().zip(voice.waveform) {
+            *bar += (level - *bar) * (1.0 - (-22.0 * dt).exp());
+        }
 
         if settled && lift_settled {
-            let keep_ticking = st.typing_active || reading_aloud || mic_feedback || live.running
+            let keep_ticking = st.typing_active || (cfg!(windows) && reading_aloud) || mic_feedback || live.running
                 || listening
                 || cli_booting
                 || st.stop_flash_until.is_some_and(|u| Instant::now() < u);
@@ -1255,7 +1283,7 @@ fn render_frame(hwnd: Window, snapshot: Option<(buadive_voice::VoiceUiState, Liv
         st.dismissed_output_at,
     );
     let compact = st.motion.shows_compact();
-    let speaking = mic_speaking(listening, &voice);
+    let speaking = mic_speaking(listening, &voice, &st.wave.bars);
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
     let (activity, tools) = if compact {
         live.compact_tool().unwrap_or((live.activity, ""))
@@ -1469,7 +1497,7 @@ fn paint_compact_notch(
     let sec = rows.seconds;
 
     let alpha_f = motion.compact_opacity();
-    paint_wave(&mut frame, motion, scale, wave, rows.listening || rows.reading_aloud, 1. - alpha_f);
+    paint_wave(&mut frame, motion, scale, wave, rows.listening || (cfg!(windows) && rows.reading_aloud), 1. - alpha_f);
     if alpha_f == 0. {
         return Some(frame);
     }
@@ -1485,7 +1513,7 @@ fn paint_compact_notch(
         ..Stroke::default()
     };
 
-    let talking = rows.speaking || rows.reading_aloud;
+    let talking = cfg!(windows) && (rows.speaking || rows.reading_aloud);
     let composing = rows.typing_active || !rows.draft.is_empty();
     // Keep the action label and live transcript even when speech owns the icon.
     if !composing || talking {
@@ -1504,6 +1532,31 @@ fn paint_compact_notch(
                 frame.stroke_path(&arc, &paint, &round_stroke(1.8), transform, None);
             }
         }
+        #[cfg(unix)]
+        CompactPhase::Speaking => {
+            // Skydive 4-bar symmetric voice waveform (`Width="1.5"`, `CornerRadius="0.75"`, `Spacing="2.5"`)
+            let n = 4usize;
+            for i in 0..n {
+                let u = i as f32 / (n - 1) as f32;
+                let bell = 0.45 + 0.55 * (u * std::f32::consts::PI).sin();
+                let sample = wave[(i * 15) / (n - 1)];
+                let kf_p = kf_ping_pong(sec * 1.45 + i as f32 * 0.18);
+                let organic = ease(EaseInOutQuad, 0.20, 0.62, kf_p);
+                let level = (sample * 1.15).max(organic).min(1.0);
+                let bh = 3.0 + bell * level * 13.0;
+                let bx = gx0 + 7.0 + i as f32 * 4.0;
+                let by = cy - bh * 0.5;
+                let k = (level * bell).clamp(0.0, 1.0);
+                let r = (99.0 + 56.0 * k) as u8;
+                let g = (211.0 + 16.0 * k) as u8;
+                let b = (251.0) as u8;
+                paint.set_color(Color::from_rgba8(r, g, b, alpha));
+                if let Some(bar) = rounded_rect(bx, by, 1.5, bh, 0.75) {
+                    frame.fill_path(&bar, &paint, FillRule::Winding, transform, None);
+                }
+            }
+        }
+        #[cfg(windows)]
         CompactPhase::Speaking => {
             // Newest sample in the center, earlier syllables moving toward the edges.
             for i in 0..9usize {
@@ -1947,7 +2000,7 @@ fn paint_wave(
     let transform = Transform::from_scale(scale, scale);
     for (i, &sample) in wave.iter().enumerate() {
         let u = i as f32 / (wave.len() - 1) as f32;
-        let amp = if listening { sample } else { 0. };
+        let amp = if listening { sample } else if cfg!(windows) { 0. } else { sample * 0.25 };
         let height = 2.2 + t * (2.2 + amp * 13.5) * (u * std::f32::consts::PI).sin();
         let x = 40. + i as f32 * (2.8 + t * 0.35);
         let y = motion.header_y() - height * 0.5;
@@ -1993,7 +2046,7 @@ fn paint_notch(
     let mut paint = Paint::default();
     let transform = Transform::from_scale(scale, scale);
 
-    paint_wave(&mut frame, motion, scale, wave, rows.listening || rows.reading_aloud, 1.);
+    paint_wave(&mut frame, motion, scale, wave, rows.listening || (cfg!(windows) && rows.reading_aloud), 1.);
     if motion.detail.value <= 0.58 {
         return Some(frame);
     }
@@ -2415,25 +2468,28 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         flash: Some(("Clicking Search", 1.0)),
         ..base
     };
-    // Speaking during a tool or while typing still paints the meter in the
-    // icon slot, without changing the status label or drawing over the text.
-    let mut motion = NotchMotion::default();
-    motion.advance(true, true, 0., 0., true);
-    for editing in [false, true] {
-        let talking = NotchRows { speaking: true, typing_active: editing, ..acting };
-        let render = |level: f32| paint_compact_notch(
-            motion, 1., &[level; 16], &talking, false, false, false, None, None,
-        ).unwrap();
-        let (low, high) = (render(0.), render(1.));
-        let mut changed = 0;
-        for (i, (a, b)) in low.pixels().iter().zip(high.pixels()).enumerate() {
-            if a != b {
-                assert!((35..70).contains(&(i % high.width() as usize)));
-                changed += 1;
+    #[cfg(windows)]
+    {
+        // Speaking during a tool or while typing still paints the meter in the
+        // icon slot, without changing the status label or drawing over the text.
+        let mut motion = NotchMotion::default();
+        motion.advance(true, true, 0., 0., true);
+        for editing in [false, true] {
+            let talking = NotchRows { speaking: true, typing_active: editing, ..acting };
+            let render = |level: f32| paint_compact_notch(
+                motion, 1., &[level; 16], &talking, false, false, false, None, None,
+            ).unwrap();
+            let (low, high) = (render(0.), render(1.));
+            let mut changed = 0;
+            for (i, (a, b)) in low.pixels().iter().zip(high.pixels()).enumerate() {
+                if a != b {
+                    assert!((35..70).contains(&(i % high.width() as usize)));
+                    changed += 1;
+                }
             }
+            assert!(changed > 40);
+            assert_eq!(resolve_compact_phase(&talking).1, "Clicking Search");
         }
-        assert!(changed > 40);
-        assert_eq!(resolve_compact_phase(&talking).1, "Clicking Search");
     }
     let (p, lbl, sub) = resolve_compact_phase(&acting);
     assert!(p == CompactPhase::Acting && lbl == "Clicking Search" && sub.is_empty());

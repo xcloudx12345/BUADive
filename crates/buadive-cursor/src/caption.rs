@@ -134,7 +134,7 @@ fn pinned(screen: Screen, text: &str, [px, py]: [u8; 2]) -> Option<(Spot, usize)
 
 fn displayed_lines(text: &str, spot: Spot, room: usize) -> Vec<String> {
     let mut lines = wrap(text, inter(true), spot.width);
-    if lines.len() > room {
+    if cfg!(windows) && lines.len() > room {
         lines.truncate(room);
         if let Some(last) = lines.last_mut() {
             *last = format!("{}…", crate::typography::fit(last, SIZE, inter(true), spot.width - SIZE).trim_end_matches('…'));
@@ -150,6 +150,7 @@ fn locate_reply(screen: Screen, text: &str, arriving: bool, at: Position, locate
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn pinned_replies_respect_corners_scale_and_negative_origins() {
     let screen = Screen { bounds: (-1200, -800, 0, 0), scale: 2. };
@@ -322,7 +323,8 @@ fn continues(old: &[String], new: &[String]) -> bool {
 }
 
 fn run(rx: mpsc::Receiver<Message>) {
-    let Ok(panel) = Panel::new("BUADiveAnswerOverlay", TITLE) else { return };
+    let class = if cfg!(windows) { "BUADiveAnswerOverlay" } else { "" };
+    let Ok(panel) = Panel::new(class, TITLE) else { return };
     let mut visible = false;
     let hide = |visible: &mut bool| {
         panel.set_visible(false);
@@ -333,6 +335,7 @@ fn run(rx: mpsc::Receiver<Message>) {
     let mut dismissed = false;
     let mut opacity = 0.;
     loop {
+        #[cfg(windows)]
         crate::panel::pump_messages();
         let busy = shown.as_ref().is_some_and(|s| {
             opacity < 1. || s.words < s.total() || s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
@@ -396,7 +399,7 @@ fn run(rx: mpsc::Receiver<Message>) {
         }
         let wrote = s.write();
         let next = (s.since.elapsed().as_secs_f32() / FADE).min(left / FADE).clamp(0.02, 1.);
-        if updated || moved || next != opacity || wrote {
+        if (cfg!(windows) && updated) || moved || next != opacity || wrote {
             opacity = next;
             let (x, y) = s.screen.origin(s.spot);
             panel.present_scaled(x, y, &s.pixmap, s.screen.scale, opacity);

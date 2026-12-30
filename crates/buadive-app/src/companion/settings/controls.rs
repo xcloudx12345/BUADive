@@ -110,7 +110,11 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ))
             .child(toggle_row(
                 "Answers on screen",
-                "Ask for a corner or a position like “reply at 75%, 25%”. Otherwise the model or app picks a spot on the display with your pointer. Esc hides the reply.",
+                if cfg!(windows) {
+                    "Ask for a corner or a position like “reply at 75%, 25%”. Otherwise the model or app picks a spot on the display with your pointer. Esc hides the reply."
+                } else {
+                    "Show replies on the display with your pointer instead of in the notch. Replies follow the pointer between displays. Skip confirmations of visible actions. Esc hides the reply."
+                },
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {

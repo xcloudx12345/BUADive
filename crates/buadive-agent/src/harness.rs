@@ -86,7 +86,7 @@ impl LiveStatus {
     }
 
     fn publish_positioned_reply(&mut self, text: &str, model: Option<[u8; 2]>) {
-        self.reply_at = requested_reply_position(&self.goal).or(model);
+        self.reply_at = if cfg!(windows) { requested_reply_position(&self.goal).or(model) } else { None };
         #[cfg(target_os = "linux")]
         if silent_voice_reply(text, false) {
             self.output_text.clear();
@@ -3112,7 +3112,7 @@ impl AgentHarness {
                     crate::prompt::PAINT_PLAN.to_string()
                 } else {
                     let base = model_profile.build_system_prompt(crate::prompt::core_system_prompt());
-                    if cfg.shows_answers_on_screen() { base + crate::prompt::ON_SCREEN_ANSWERS } else { base }
+                    with_answer_prompt(base, &cfg)
                 },
                 prompt: turn_prompt,
                 images: std::mem::take(&mut pending_images),
@@ -3145,7 +3145,7 @@ impl AgentHarness {
             let stream_attempt_id = attempt_id;
             status_arc.write().draft_text.clear();
             // Only stream answers that will not be held back for more speech or a game still in play.
-            let user_position = requested_reply_position(&input.text);
+            let user_position = if cfg!(windows) { requested_reply_position(&input.text) } else { None };
             let stream_answer = !spoken && cfg.shows_answers_on_screen() && input.is_final && !continuous_mode
                 && !last_snap.as_ref().is_some_and(|s| should_reject_premature_chess_done(s, &input.text));
             let (stream_act_tx, mut stream_act_rx) = mpsc::unbounded_channel::<buadive_providers::StreamedAction>();
@@ -3269,7 +3269,7 @@ impl AgentHarness {
                             answer.push_str(&t);
                             if let Some((text, pos)) = partial_answer(&answer) {
                                 let mut status = status_arc.write();
-                                status.reply_at = user_position.or(pos);
+                                status.reply_at = if cfg!(windows) { user_position.or(pos) } else { None };
                                 status.draft_text = text;
                             }
                         }
@@ -7259,11 +7259,16 @@ pub fn standby_system_prompt(cfg: &AppConfig) -> String {
 fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::ReasoningEffort) -> String {
     let base = crate::model_profile::ModelPromptProfile::for_model(&cfg.provider, model, effort)
         .build_system_prompt(crate::prompt::core_system_prompt());
+    with_answer_prompt(base, cfg)
+}
+
+fn with_answer_prompt(mut base: String, cfg: &AppConfig) -> String {
     if cfg.shows_answers_on_screen() {
-        base + crate::prompt::ON_SCREEN_ANSWERS
-    } else {
-        base
+        #[cfg(windows)]
+        base.push_str(crate::prompt::WINDOWS_REPLY_POSITION);
+        base.push_str(crate::prompt::ON_SCREEN_ANSWERS);
     }
+    base
 }
 
 #[cfg(target_os = "linux")]
