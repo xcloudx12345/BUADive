@@ -145,24 +145,7 @@ pub(super) fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
     }
     let model = s.speech_model.label();
     let content = if let Some(p) = s.installing {
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(12.0)
-            .child(
-                text(if s.speech_model.vietnamese_enhanced() { format!("Preparing {model} · download and conversion may take several minutes…") } else { format!("Installing {model} · {p}%") })
-                    .font(inter_style(12.0, 500.0).lh(15.0))
-                    .color(text_primary()),
-            )
-            .children((!s.speech_model.vietnamese_enhanced()).then(||
-                row()
-                    .w(160.0)
-                    .h(5.0)
-                    .radius(2.5)
-                    .fill(bg_hover())
-                    .child(el().w(1.6 * p as f32).h(5.0).radius(2.5).fill(text_primary()))
-            ))
+        crate::companion::transfer_status(p)
     } else {
         row()
             .w_full()
@@ -192,8 +175,8 @@ pub(super) fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
                                 }),
                         )
                         .font(inter_style(11.5, 400.0).lh(15.0))
-                        .color(text_muted())
-                        .truncate(),
+                        .color(if s.setup_error.is_some() { warning_color() } else { text_muted() })
+                        .wrap(),
                     ),
             )
             .child(
@@ -250,12 +233,7 @@ pub(super) fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
     let model = s.speech_model.label();
     if let Some(p) = s.installing {
-        if s.speech_model.vietnamese_enhanced() {
-            return panel.child(field_label("Downloading and converting Vietnamese speech files…"));
-        }
-        return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
-            .child(row().w(280.).h(5.).radius(2.5).fill(bg_hover())
-                .child(el().w(2.8 * p as f32).h(5.).radius(2.5).fill(text_primary())));
+        return panel.child(crate::companion::transfer_status(p));
     }
     if s.voice_ui.ready && s.speech_installed {
         panel = panel.child(field_label(&format!("{} is ready on this computer.", s.voice_ui.backend_label)));

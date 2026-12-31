@@ -258,6 +258,8 @@ struct NotchWindowState {
     hovered_stop: bool,
     hovered_hide: bool,
     tracking_mouse: bool,
+    last_interaction: Instant,
+    was_working: bool,
     output_page: usize,
     page_timestamp: Option<Instant>,
     page_scale: f32,
@@ -320,6 +322,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         hovered_stop: false,
         hovered_hide: false,
         tracking_mouse: false,
+        last_interaction: Instant::now(),
+        was_working: false,
         output_page: 0,
         page_timestamp: None,
         page_scale: 0.,
@@ -445,7 +449,7 @@ fn live_status(st: &NotchWindowState) -> LiveStatus {
 }
 
 fn notch_status(mut live: LiveStatus, on_screen: bool) -> LiveStatus {
-    if on_screen {
+    if on_screen && !waiting_for_reply(&live) {
         live.output_updated_at = None;
         #[cfg(windows)]
         live.output_text.clear();
@@ -595,7 +599,7 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
         let total_h = st.motion.height();
         if compact_out && st.motion.drawer.value > 12.0 {
             let (hx0, hy0, hx1, hy1) = compact_hide_button_bounds(lw);
-            if lx >= hx0 - 4.0 && lx <= hx1 + 4.0 && ly >= hy0 - 3.0 && ly <= hy1 + 4.0 {
+            if !waiting_for_reply(&live) && lx >= hx0 - 4.0 && lx <= hx1 + 4.0 && ly >= hy0 - 3.0 && ly <= hy1 + 4.0 {
                 return NotchHit::HideOutput;
             }
             if ly >= total_h - REPLY_NAV_H && ly <= total_h {
@@ -1080,6 +1084,26 @@ fn voice_meter_tracks_audio_and_decays_independently_of_refresh_rate() {
     assert_eq!(wave.bars, [0.; 16]);
 }
 
+fn waiting_for_reply(live: &LiveStatus) -> bool {
+    live.running && live.output_text.starts_with("[ASK] ")
+}
+
+fn fold_after_idle(elapsed: Duration, engaged: bool, reading: bool) -> bool {
+    !engaged && elapsed >= Duration::from_secs(if reading { 9 } else { 5 })
+}
+
+#[test]
+fn folded_header_keeps_questions_and_active_edits_open() {
+    assert!(fold_after_idle(Duration::from_secs(5), false, false));
+    assert!(!fold_after_idle(Duration::from_secs(8), false, true));
+    assert!(fold_after_idle(Duration::from_secs(9), false, true));
+    assert!(!fold_after_idle(Duration::from_secs(90), true, true));
+    let mut live = LiveStatus::default();
+    live.running = true;
+    live.output_text = "[ASK] Which tab?".into();
+    assert!(waiting_for_reply(&notch_status(live, true)));
+}
+
 fn tick_notch_animation(hwnd: Window) {
     let snapshot = {
         let mut guard = state_slot().lock();
@@ -1089,7 +1113,8 @@ fn tick_notch_animation(hwnd: Window) {
         let voice = st.shared.voice.ui_state();
         let live = st.shared.harness.status();
         let on_screen = st.shared.config.read().shows_answers_on_screen();
-        update_caption(st, &live, on_screen);
+        let asking = waiting_for_reply(&live);
+        update_caption(st, &live, on_screen && !asking);
         let live = notch_status(live, on_screen);
         if live.running
             && !st.typing_active
@@ -1113,6 +1138,10 @@ fn tick_notch_animation(hwnd: Window) {
             live.output_updated_at,
             st.dismissed_output_at,
         );
+        if live.running != st.was_working || st.page_timestamp != live.output_updated_at {
+            st.last_interaction = Instant::now();
+            st.was_working = live.running;
+        }
         if st.page_timestamp != live.output_updated_at {
             st.output_page = 0;
             st.page_timestamp = live.output_updated_at;
@@ -1122,11 +1151,16 @@ fn tick_notch_animation(hwnd: Window) {
             st.reply_lines.clear();
         } else if st.reply_lines.is_empty() || st.page_scale != st.scale {
             st.page_scale = st.scale;
-            st.reply_lines = compact_output_lines(&live.output_text, st.font_reg, st.scale);
+            st.reply_lines = compact_output_lines(live.output_text.strip_prefix("[ASK] ").unwrap_or(&live.output_text), st.font_reg, st.scale);
             st.output_page = st.output_page.min(st.reply_lines.len().div_ceil(REPLY_PAGE_LINES).saturating_sub(1));
         }
         let output_active = compact_output_visible;
-        let compact = is_effective_compact(st, live.running, listening, output_active, cli_booting);
+        let engaged = asking || st.tracking_mouse || st.press_origin.is_some()
+            || st.typing_active || !st.draft.is_empty() || st.shared.voice.speech_guard().is_speaking();
+        if engaged { st.last_interaction = Instant::now(); }
+        let folded = cfg!(windows) && fold_after_idle(st.last_interaction.elapsed(), engaged, output_active);
+        if folded { st.expanded_row = None; }
+        let compact = asking || folded || is_effective_compact(st, live.running, listening, output_active, cli_booting);
         let speaking = mic_speaking(listening, &voice, &st.wave.bars);
         let reading_aloud = st.shared.voice.speech_guard().is_speaking();
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
@@ -1161,7 +1195,7 @@ fn tick_notch_animation(hwnd: Window) {
         let target_extra = if !st.expanded {
             0.0
         } else if compact {
-            reply_height(&st.reply_lines)
+            if folded { 0. } else { reply_height(&st.reply_lines) }
         } else {
             target_extra_height(st.expanded_row, &rows, st.font_reg, st.scale)
         };
@@ -1191,7 +1225,8 @@ fn tick_notch_animation(hwnd: Window) {
         }
 
         if settled && lift_settled {
-            let keep_ticking = st.typing_active || (cfg!(windows) && reading_aloud) || mic_feedback || live.running
+            let keep_ticking = (cfg!(windows) && output_active && !folded && !st.tracking_mouse)
+                || st.typing_active || (cfg!(windows) && reading_aloud) || mic_feedback || live.running
                 || listening
                 || cli_booting
                 || st.stop_flash_until.is_some_and(|u| Instant::now() < u);
@@ -1358,6 +1393,9 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
     if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
         return (CompactPhase::NetworkAlert, net, String::new());
     }
+    if rows.running && rows.output.starts_with("[ASK] ") {
+        return (CompactPhase::Watching, "Cần bạn chọn", "Gõ hoặc nói".into());
+    }
     if rows.running {
         return match rows.activity {
             Activity::StartingCli => {
@@ -1419,6 +1457,9 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
         return (CompactPhase::Listening, "Listening", String::new());
     }
     if !rows.output.trim().is_empty() {
+        if cfg!(windows) && !rows.show_compact_output {
+            return (CompactPhase::Done, "Reply", rows.output.trim().replace('\n', " "));
+        }
         return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
     }
     (CompactPhase::Listening, if rows.monitoring { "Standby" } else { "Muted" }, String::new())
@@ -1726,14 +1767,14 @@ fn paint_compact_notch(
     let max_text_w = (text_right - text_x).max(40.0) * scale;
     let face_bold = bold.or(regular);
     let face_reg = regular.or(bold);
-    let primary_px = 12.6 * scale;
+    let primary_px = 13.0 * scale;
     let sub_px = 11.2 * scale;
     let baseline = ((cy + 4.3) * scale) as i32;
 
     if rows.typing_active || !rows.draft.is_empty() {
         if let Some(fr) = face_reg {
             let (shown, col) = if rows.draft.is_empty() {
-                ("Type a command…".to_string(), scale_rgb((146, 160, 182), alpha_f))
+                (if rows.output.starts_with("[ASK] ") { "Nhập câu trả lời…" } else { "Type a command…" }.to_string(), scale_rgb((179, 199, 221), alpha_f))
             } else {
                 (truncate_tail(rows.draft, fr, primary_px, max_text_w - 4.0 * scale), scale_rgb((244, 246, 250), alpha_f))
             };
@@ -1769,7 +1810,7 @@ fn paint_compact_notch(
         let rem_w = max_text_w - primary_w - 8.0 * scale;
         let inline_sub = if transcribing {
             rows.partial
-        } else if phase == CompactPhase::Done && rows.show_compact_output {
+        } else if phase == CompactPhase::Done && rows.show_compact_output && extra_h > 10. {
             rows.clock
         } else {
             sub_label.trim()
@@ -1810,30 +1851,30 @@ fn paint_compact_notch(
             frame.fill_path(&sep, &paint, FillRule::Winding, transform, None);
         }
 
-        // Subtle monochrome "Hide" button tucked top-right of the output drawer
-        let (hx0, hy0, hx1, hy1) = compact_hide_button_bounds(lw);
-        paint.set_color(Color::from_rgba8(
-            if hovered_hide { 58 } else { 30 },
-            if hovered_hide { 58 } else { 30 },
-            if hovered_hide { 64 } else { 34 },
-            out_a_u8,
-        ));
-        if let Some(pill) = rounded_rect(hx0, hy0, hx1 - hx0, hy1 - hy0, 6.0) {
-            frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
+        if !rows.output.starts_with("[ASK] ") {
+            let (hx0, hy0, hx1, hy1) = compact_hide_button_bounds(lw);
+            paint.set_color(Color::from_rgba8(
+                if hovered_hide { 58 } else { 30 },
+                if hovered_hide { 58 } else { 30 },
+                if hovered_hide { 64 } else { 34 },
+                out_a_u8,
+            ));
+            if let Some(pill) = rounded_rect(hx0, hy0, hx1 - hx0, hy1 - hy0, 6.0) {
+                frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
+            }
+            if let Some(fb) = face_bold {
+                let hide_px = 10.2 * scale;
+                let hw = buadive_cursor::typography::measure_text("Hide", hide_px, Some(fb));
+                let hx = ((hx0 + hx1) * 0.5 * scale - hw * 0.5) as i32;
+                let hy = (((hy0 + hy1) * 0.5 + 3.4) * scale) as i32;
+                let col = if hovered_hide {
+                    scale_rgb((250, 250, 252), out_alpha)
+                } else {
+                    scale_rgb((186, 186, 194), out_alpha)
+                };
+                draw_text(&mut frame, fb, "Hide", hide_px, hx, hy, col);
+            }
         }
-        if let Some(fb) = face_bold {
-            let hide_px = 10.2 * scale;
-            let hw = buadive_cursor::typography::measure_text("Hide", hide_px, Some(fb));
-            let hx = ((hx0 + hx1) * 0.5 * scale - hw * 0.5) as i32;
-            let hy = (((hy0 + hy1) * 0.5 + 3.4) * scale) as i32;
-            let col = if hovered_hide {
-                scale_rgb((250, 250, 252), out_alpha)
-            } else {
-                scale_rgb((186, 186, 194), out_alpha)
-            };
-            draw_text(&mut frame, fb, "Hide", hide_px, hx, hy, col);
-        }
-
         // Wrapped monochrome agent reply text
         if let Some(fr) = face_reg {
             let fallback;
@@ -1950,10 +1991,19 @@ fn paint_shell(motion: NotchMotion, scale: f32) -> Option<Pixmap> {
         + 3. * (motion.drawer.value / 40.).min(1.) * (1. - detail);
     let body = notch_path(w, h, radius * scale, motion.lift.value, t)?;
     let mut paint = Paint::default();
-    paint.set_color(Color::BLACK);
+    // Layered windows use premultiplied alpha. Keep the idle logo on its
+    // original black silhouette and progressively tint the working surface.
+    let open = ((t - 0.2) / 0.8).clamp(0., 1.);
+    paint.set_color(Color::from_rgba8((16. * open) as u8, (26. * open) as u8,
+        (43. * open) as u8, (255. - 25. * open) as u8));
     paint.anti_alias = true;
     frame.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
 
+    if open > 0. {
+        paint.set_color(Color::from_rgba8(198, 226, 255, (92. * open) as u8));
+        frame.stroke_path(&body, &paint, &Stroke { width: 1.6 * scale, ..Default::default() },
+            Transform::identity(), None);
+    }
     // Keep the mark centered during the press preview, then lead the content in.
     let progress = reveal(t / 0.48, 0.13);
     let size = (17. + t) * scale;

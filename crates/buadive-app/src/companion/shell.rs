@@ -60,7 +60,7 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
         .pl(leading).pr(trailing)
         .w_full()
         .h(34.0)
-        .fill(bg_void())
+        .fill(Color::TRANSPARENT)
         .items_center()
         .child(
             row()
@@ -133,7 +133,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         row()
             .key(key).role("button").label(label)
             .w_full().h(37.).px(12.).gap(10.).items_center().radius(9.)
-            .fill(if active { text_primary().alpha(0.08) } else { Color::TRANSPARENT })
+            .fill(if active { accent().alpha(0.17) } else { Color::TRANSPARENT })
             .hover(text_primary().alpha(0.11))
             .on_press(move |s: &mut CompanionState| {
                 { s.menu_open = false; }
@@ -188,7 +188,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         runs_list = runs_list.child(
             row().key(format!("run-{id}")).role("button").label(format!("{status} · {}", run.goal))
                 .w_full().px(11.).py(10.).gap(10.).radius(9.)
-                .fill(if selected { text_primary().alpha(0.065) } else { Color::TRANSPARENT })
+                .fill(if selected { accent().alpha(0.12) } else { Color::TRANSPARENT })
                 .hover(text_primary().alpha(0.10))
                 .on_press(move |s: &mut CompanionState| {
                     s.menu_open = false;
@@ -259,9 +259,9 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
     let footer = footer.child(ultra_button).child(shortcut_button).child(model).child(feedback_button);
 
     let sidebar = if blurred && cfg!(target_os = "macos") {
-        col().fill(bg_sidebar().alpha(0.90)).system_material(rune::SystemMaterial::Sidebar)
+        col().fill(bg_sidebar().alpha(0.73)).system_material(rune::SystemMaterial::Sidebar)
     } else if blurred {
-        col().fill(bg_sidebar().alpha(0.88))
+        col().fill(bg_sidebar().alpha(0.68))
     } else {
         col().gradient(bg_surface(), bg_sidebar())
     };

@@ -392,6 +392,7 @@ impl ToolExecutor {
         let mut image_meta: Option<ExecutedImageMeta> = None;
         #[cfg(target_os = "linux")]
         let mut opened_fallback = false;
+        let mut opening_player_menu = false;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
@@ -1053,7 +1054,32 @@ impl ToolExecutor {
                     },
                 };
 
-                let mut matched_node: Option<&UiNode> = last_snap.and_then(|s| s.find_node(id, name));
+                // Hidden player controls can disappear from accessibility altogether.
+                // Reveal the player before visual grounding, never click a guessed location.
+                let named_settings = cfg!(windows) && !right && !double && id.is_none()
+                    && matches!(name.or(visual), Some("Settings" | "Cài đặt" | "Player settings"));
+                let revealed;
+                let _reveal_scope;
+                let last_snap = if let Some((url, player)) = last_snap.and_then(youtube_player)
+                    .filter(|_| named_settings && last_snap.and_then(player_gear).is_none()) {
+                    anyhow::ensure!(!last_snap.is_some_and(player_menu_open), "Menu already open. Choose Quality or the requested resolution directly.");
+                    check_pointer_fallback()?;
+                    anyhow::ensure!(window != 0 && foreground_window_rect().is_some_and(|(w, ..)| w == window), "Player lost focus");
+                    let (x, y) = player.center();
+                    _reveal_scope = BatchCursorScope::enter();
+                    hover_point(window, x, y)?;
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    check_cancel()?;
+                    uia_full_snapshots += 1;
+                    revealed = self.uia.snapshot_foreground(160).await?;
+                    anyhow::ensure!(revealed.window.hwnd == window && player_gear(&revealed).is_some_and(|(page, _)| page == url)
+                        && buadive_cursor::cursor_pos().is_some_and(|(px, py)| (px-x).abs() <= 3 && (py-y).abs() <= 3),
+                        "Player controls unavailable after hover. Inspect the current player.");
+                    Some(&revealed)
+                } else { last_snap };
+                let mut matched_node: Option<&UiNode> = if named_settings && last_snap.and_then(youtube_player).is_some() {
+                    last_snap.and_then(player_gear).map(|(_, n)| n)
+                } else { last_snap.and_then(|s| s.find_node(id, name)) };
                 let number_hit = if matched_node.is_none() {
                     args.get("number")
                         .and_then(|v| v.as_u64())
@@ -1123,6 +1149,19 @@ impl ToolExecutor {
                             anyhow::ensure!(!last_snap.is_some_and(|s| s.nodes.iter().any(|n|
                                 n.rect.contains_point(x,y) && (n.is_protected || (!n.is_enabled && n.is_interactive())))),
                                 "Protected or disabled target");
+                        }
+                    }
+                }
+                if cfg!(windows) && !right && !double {
+                    if let Some((_, gear)) = last_snap.and_then(player_gear) {
+                        if matched_node.is_none() && name.is_none() && id.is_none()
+                            && explicit_xy.is_some_and(|(x, y)| gear.rect.contains_point(x, y)) {
+                            matched_node = Some(gear);
+                        }
+                        if matched_node.is_some_and(|n| n.id == gear.id) {
+                            anyhow::ensure!(!last_snap.is_some_and(player_menu_open),
+                                "Player menu already open. Select Quality or a resolution directly.");
+                            opening_player_menu = true;
                         }
                     }
                 }
@@ -1244,7 +1283,30 @@ impl ToolExecutor {
                                     "btn" | "link" | "tab" | "menu" | "chk" | "rad"
                                 )
                         });
-                    if !prefer_hw_click {
+                    if opening_player_menu && !independent {
+                        check_pointer_fallback()?;
+                        let (x, y) = live_center;
+                        anyhow::ensure!(window != 0 && foreground_window_rect().is_some_and(|(w, ..)| w == window),
+                            "Player lost focus. Refresh controls.");
+                        let _scope = BatchCursorScope::enter();
+                        hover_point(window, x, y)?;
+                        tokio::time::sleep(Duration::from_millis(220)).await;
+                        check_cancel()?;
+                        uia_full_snapshots += 1;
+                        let fresh = self.uia.snapshot_foreground(110).await?;
+                        let before = last_snap.and_then(player_gear).map(|(url, _)| url);
+                        let (url, gear) = player_gear(&fresh).context("Refresh player controls after hover")?;
+                        anyhow::ensure!(fresh.window.hwnd == window && Some(url) == before
+                            && gear.rect.contains_point(x, y) && (gear_closed(gear) || gear.state.is_none()) && !player_menu_open(&fresh),
+                            "Player or menu changed during hover. Inspect before acting.");
+                        check_cancel()?;
+                        anyhow::ensure!(foreground_window_rect().is_some_and(|(w, ..)| w == window)
+                            && buadive_cursor::cursor_pos().is_some_and(|(px, py)| gear.rect.contains_point(px, py)),
+                            "Pointer or focus moved. Refresh controls.");
+                        mouse_click(window, x, y, false, false)?;
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        output = "Hovered over the YouTube player and clicked Settings once.".into();
+                    } else if !prefer_hw_click {
                         // Prefer instant UIA pattern first, fall back cleanly to a real hardware click.
                         // CRITICAL: On Chromium/Electron React apps (T3 Code, VS Code, Dia, Chrome, Discord),
                         // `LegacyIAccessible.DoDefaultAction` often returns S_OK without firing React's
@@ -1264,7 +1326,7 @@ impl ToolExecutor {
                         match activation {
                             Ok(res)
                                 if res.used_pattern
-                                    && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
+                                    && (independent || !(is_chromium && res.message.contains("LegacyIAccessible"))) =>
                             {
                                 output = format!("{} (\"{}\")", res.message, node.name);
                             }
@@ -3050,6 +3112,17 @@ impl ToolExecutor {
             .as_ref()
             .zip(last_snap)
             .is_some_and(|(new, old)| new.diff_from(old).is_some());
+        let player_open = opening_player_menu && observe_after && new_snapshot.as_ref()
+            .is_some_and(|s| s.window.hwnd == window && player_menu_open(s));
+        if opening_player_menu && observe_after && !aborted_by_user {
+            if player_open {
+                output.push_str(" Settings open. For resolution, use the latest Quality / Chất lượng row. Do not click the gear again.");
+            } else if independent {
+                output.push_str(" Menu unconfirmed. Keep my mouse free blocks hover. Ask the user to reveal the controls if needed.");
+            } else {
+                output.push_str(" Menu unconfirmed. Inspect the player before retrying. Moving video is not confirmation.");
+            }
+        }
         let is_raw_xy_click = tool == "click"
             && args.get("id").is_none()
             && args.get("name").is_none()
@@ -3087,7 +3160,8 @@ impl ToolExecutor {
                 | "hide_numbers"
         );
         let observed_effect = !aborted_by_user
-            && (is_read_only_tool
+            && (!opening_player_menu || !observe_after || player_open)
+            && (player_open || is_read_only_tool
                 || dom_watch_hit
                 || dom_changed
                 || cv_saw_change);
@@ -3662,7 +3736,48 @@ fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
     false
 }
 
+// Resolve the player gear locally, including Norton Neo. Ignore browser chrome,
+// other pages and ambiguous controls even when they have the same label.
+fn youtube_player(s: &UiSnapshot) -> Option<(&str, &UiNode)> {
+    let url = s.nodes.iter().filter(|n| n.role == "doc").filter_map(|n| n.value.as_deref())
+        .find(|v| v.starts_with("https://www.youtube.com/watch?") || v.starts_with("https://youtube.com/watch?"))?;
+    let mut players = s.nodes.iter().filter(|n| n.role == "group" && !n.rect.is_empty()
+        && matches!(n.name.as_str(), "YouTube video player" | "Trình phát video YouTube"));
+    let player = players.next()?;
+    players.next().is_none().then_some((url, player))
+}
+
+fn player_gear(s: &UiSnapshot) -> Option<(&str, &UiNode)> {
+    let (url, player) = youtube_player(s)?;
+    let mut gears = s.nodes.iter().filter(|n| {
+        let (x, y) = n.center();
+        n.role == "btn" && n.is_enabled && !n.is_protected && !n.rect.is_empty()
+            && matches!(n.name.as_str(), "Settings" | "Cài đặt")
+            && player.rect.contains_point(x, y)
+    });
+    let gear = gears.next()?;
+    gears.next().is_none().then_some((url, gear))
+}
+
+fn gear_closed(node: &UiNode) -> bool {
+    node.state.as_deref().is_some_and(|s| s.split(',').any(|flag| flag.trim() == "collapsed"))
+}
+
+fn player_menu_open(s: &UiSnapshot) -> bool {
+    let Some((_, player)) = youtube_player(s) else { return false };
+    player_gear(s).is_some_and(|(_, n)| n.state.as_deref().is_some_and(|v|
+        v.split(',').any(|flag| flag.trim() == "expanded")))
+        || s.nodes.iter().any(|n| {
+            let (x, y) = n.center();
+            player.rect.contains_point(x, y) && !n.rect.is_empty()
+                && ((matches!(n.role.as_str(), "btn" | "menu" | "text" | "mi")
+                    && (n.name.starts_with("Quality") || n.name.starts_with("Chất lượng")))
+                    || (n.role == "rad" && n.name.split_once('p').is_some_and(|(h, _)| h.parse::<u16>().is_ok())))
+        })
+}
+
 fn is_chromium_or_browser(process_name: &str) -> bool {
+    if process_name.eq_ignore_ascii_case("neo.exe") { return true; }
     let p = process_name.to_ascii_lowercase();
     if cfg!(target_os = "linux") && buadive_uia::is_browser_process(&p) {
         return true;
@@ -5071,6 +5186,32 @@ mod tests {
 
     use super::*;
     use buadive_uia::{Rect, WindowInfo};
+
+    #[test]
+    fn youtube_gear_is_scoped_to_player_and_observes_menu_state() {
+        let mut s = UiSnapshot::default();
+        let rect = Rect { left: 2, top: 10, right: 800, bottom: 510 };
+        s.nodes = vec![
+            UiNode { role: "doc".into(), value: Some("https://www.youtube.com/watch?v=test".into()), ..Default::default() },
+            UiNode { role: "group".into(), name: "Trình phát video YouTube".into(), rect, ..Default::default() },
+            UiNode { role: "btn".into(), name: "Cài đặt".into(), rect, is_enabled: true, state: Some("collapsed".into()), ..Default::default() },
+        ];
+        assert!(is_chromium_or_browser("neo.exe"));
+        assert!(gear_closed(player_gear(&s).unwrap().1));
+        assert!(!player_menu_open(&s));
+        s.nodes[2].state = Some("expanded".into());
+        assert!(player_menu_open(&s));
+        let gear = s.nodes.pop().unwrap();
+        assert!(player_gear(&s).is_none() && youtube_player(&s).is_some());
+        s.nodes.push(UiNode { role: "rad".into(), name: "480p".into(), rect, ..Default::default() });
+        assert!(player_menu_open(&s));
+        s.nodes[2] = gear;
+        s.nodes[2].is_protected = true;
+        assert!(player_gear(&s).is_none());
+        s.nodes[2].is_protected = false;
+        s.nodes[0].value = Some("https://example.org/watch?v=test".into());
+        assert!(player_gear(&s).is_none());
+    }
 
     #[test]
     fn blender_and_canvas_apps_compute_viewport_hover_center() {

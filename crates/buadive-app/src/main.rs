@@ -714,9 +714,7 @@ async fn run_test_onejev(goal: String, do_install: bool, vision: bool) -> Result
             crate::install::onejev_download_mb()
         );
         let dir = crate::install::download_onejev(|p| {
-            if p % 10 == 0 {
-                println!("  OneJev-0.8B install: {p}%");
-            }
+            println!("  {} · {}% · {}", p.phase, p.percent, p.details());
         })
         .await?;
         println!("Installed OneJev-0.8B into {}", dir.display());

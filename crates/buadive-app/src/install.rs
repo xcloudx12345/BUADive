@@ -20,6 +20,66 @@ use std::sync::{
 };
 use tokio::io::AsyncWriteExt;
 
+#[derive(Clone, Copy, Debug)]
+pub struct DownloadProgress {
+    pub phase: &'static str,
+    pub file: &'static str,
+    pub percent: u8,
+    pub bytes: u64,
+    pub total: u64,
+    pub speed: f64,
+}
+
+impl DownloadProgress {
+    pub fn phase(phase: &'static str, file: &'static str) -> Self {
+        Self { phase, file, percent: 0, bytes: 0, total: 0, speed: 0.0 }
+    }
+
+    fn at(mut self, bytes: u64, total: u64, speed: f64) -> Self {
+        self.bytes = bytes.min(total);
+        self.total = total;
+        self.percent = (self.bytes.saturating_mul(100) / total.max(1)).min(99) as u8;
+        self.speed = speed;
+        self
+    }
+
+    pub fn details(self) -> String {
+        if self.total == 0 { return self.file.to_owned(); }
+        let mut detail = format!("{}   ·   {:.1} / {:.1} MB", self.file,
+            self.bytes as f64 / 1e6, self.total as f64 / 1e6);
+        if self.phase == "Downloading" {
+            detail.push_str(&format!("   ·   {:.2} MB/s", self.speed / 1e6));
+        }
+        detail
+    }
+}
+
+// Measure the aggregate across workers. Verified files never contribute to throughput.
+struct Transfer {
+    file: &'static str,
+    offset: u64,
+    total: u64,
+    sample: (std::time::Instant, u64),
+}
+
+impl Transfer {
+    fn sample(&mut self, count: u64, force: bool) -> Option<DownloadProgress> {
+        let elapsed = self.sample.0.elapsed().as_secs_f64();
+        if !force && elapsed < 0.25 { return None; }
+        let speed = count.saturating_sub(self.sample.1) as f64 / elapsed.max(0.001);
+        self.sample = (std::time::Instant::now(), count);
+        Some(DownloadProgress::phase("Downloading", self.file).at(self.offset + count, self.total, speed))
+    }
+}
+
+fn network_error(err: reqwest::Error) -> anyhow::Error {
+    let reason = if let Some(status) = err.status() { format!("HTTP {status}") }
+        else if err.is_timeout() { "Network timeout".into() }
+        else if err.is_connect() { "Connection failed".into() }
+        else { "Network transfer failed".into() };
+    anyhow::Error::new(err.without_url()).context(reason)
+}
+
 const RANGE_WORKERS: usize = 6;
 const RANGE_THRESHOLD: u64 = 8 * 1024 * 1024;
 const SLICE_MAX_ATTEMPTS: usize = 3;
@@ -162,7 +222,9 @@ fn build_download_client(https_only: bool) -> Result<reqwest::Client> {
 fn verify_file_sha256_sync(path: &Path, expected_size: u64, expected_hash: &str) -> Result<bool> {
     let meta = match std::fs::metadata(path) {
         Ok(m) if m.is_file() => m,
-        _ => return Ok(false),
+        Ok(_) => anyhow::bail!("Expected a file at {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     if meta.len() != expected_size {
         return Ok(false);
@@ -238,9 +300,8 @@ async fn download_ranged_to_stage(
     stage: &Path,
     size: u64,
     workers: usize,
-    done_before: u64,
-    grand_total: u64,
-    progress: &mut (dyn FnMut(u8) + Send),
+    transfer: &mut Transfer,
+    progress: &mut (dyn FnMut(DownloadProgress) + Send),
 ) -> Result<()> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -264,8 +325,7 @@ async fn download_ranged_to_stage(
     }
 
     let downloaded = Arc::new(AtomicU64::new(0));
-    let last_pct = Arc::new(AtomicU64::new(u64::MAX));
-    let (pct_tx, mut pct_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+    let (tick_tx, mut ticks) = tokio::sync::mpsc::channel::<()>(1);
     let mut handles = Vec::with_capacity(ranges.len());
 
     for (slice_start, slice_end) in ranges {
@@ -273,8 +333,7 @@ async fn download_ranged_to_stage(
         let url = resolved_url.to_string();
         let file = Arc::clone(&file);
         let downloaded = Arc::clone(&downloaded);
-        let last_pct = Arc::clone(&last_pct);
-        let pct_tx = pct_tx.clone();
+        let tick_tx = tick_tx.clone();
 
         handles.push(tokio::spawn(async move {
             let mut last_err: Option<anyhow::Error> = None;
@@ -285,15 +344,15 @@ async fn download_ranged_to_stage(
                         .get(&url)
                         .header(reqwest::header::RANGE, format!("bytes={cursor}-{slice_end}"))
                         .send()
-                        .await?
-                        .error_for_status()?;
+                        .await.map_err(network_error)?
+                        .error_for_status().map_err(network_error)?;
                     ensure!(
                         resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
                             || (slice_start == 0 && resp.status() == reqwest::StatusCode::OK),
                         "unexpected HTTP {} for range {slice_start}-{slice_end}",
                         resp.status()
                     );
-                    while let Some(chunk) = resp.chunk().await? {
+                    while let Some(chunk) = resp.chunk().await.map_err(network_error)? {
                         let remaining = (slice_end + 1).saturating_sub(cursor) as usize;
                         if remaining == 0 {
                             break;
@@ -303,13 +362,10 @@ async fn download_ranged_to_stage(
                         let write_off = cursor;
                         let f = Arc::clone(&file);
                         tokio::task::spawn_blocking(move || write_all_at(&f, write_off, &bytes))
-                            .await??;
+                            .await?.context("Writing download to disk")?;
                         cursor += take as u64;
-                        let total_dl = downloaded.fetch_add(take as u64, Ordering::Relaxed) + take as u64;
-                        let pct = ((done_before + total_dl) * 100 / grand_total.max(1)).min(99);
-                        if last_pct.swap(pct, Ordering::Relaxed) != pct {
-                            let _ = pct_tx.send(pct as u8);
-                        }
+                        downloaded.fetch_add(take as u64, Ordering::Relaxed);
+                        let _ = tick_tx.try_send(());
                     }
                     ensure!(
                         cursor > slice_end,
@@ -337,15 +393,14 @@ async fn download_ranged_to_stage(
             Err(last_err.unwrap_or_else(|| anyhow!("range slice {slice_start}-{slice_end} failed")))
         }));
     }
-    drop(pct_tx);
-
-    while let Some(p) = pct_rx.recv().await {
-        progress(p);
+    drop(tick_tx);
+    while ticks.recv().await.is_some() {
+        if let Some(p) = transfer.sample(downloaded.load(Ordering::Relaxed), false) { progress(p); }
     }
     for h in handles {
         h.await??;
     }
-    file.sync_data()?;
+    file.sync_data().context("Saving download to disk")?;
     Ok(())
 }
 
@@ -353,7 +408,7 @@ async fn download_ranged_to_stage(
 /// resilient single-stream with 3x retry otherwise) and verifies exact byte count + SHA-256!
 async fn download_one_verified(
     client: &reqwest::Client,
-    name: &str,
+    name: &'static str,
     url: &str,
     size: u64,
     hash: &'static str,
@@ -361,8 +416,11 @@ async fn download_one_verified(
     done_before: u64,
     grand_total: u64,
     range_threshold: u64,
-    progress: &mut (dyn FnMut(u8) + Send),
+    progress: &mut (dyn FnMut(DownloadProgress) + Send),
 ) -> Result<()> {
+    let mut transfer = Transfer { file: name, offset: done_before, total: grand_total,
+        sample: (std::time::Instant::now(), 0) };
+    progress(DownloadProgress::phase("Connecting", name).at(done_before, grand_total, 0.));
     let probed = if size >= range_threshold {
         probe_range(client, url).await.filter(|(_, remote_sz)| *remote_sz == size)
     } else {
@@ -376,8 +434,7 @@ async fn download_one_verified(
             stage,
             size,
             RANGE_WORKERS,
-            done_before,
-            grand_total,
+            &mut transfer,
             progress,
         )
         .await
@@ -386,19 +443,15 @@ async fn download_one_verified(
         let mut ok = false;
         for attempt in 0..SLICE_MAX_ATTEMPTS {
             let attempt_res: Result<()> = async {
-                let mut response = client.get(url).send().await?.error_for_status()?;
-                let mut file = tokio::fs::File::create(stage).await?;
+                let mut response = client.get(url).send().await.map_err(network_error)?.error_for_status().map_err(network_error)?;
+                let mut file = tokio::fs::File::create(stage).await.with_context(|| format!("Creating {}", stage.display()))?;
                 let mut count = 0u64;
-                let mut last_pct = u8::MAX;
-                while let Some(bytes) = response.chunk().await? {
+                transfer.sample = (std::time::Instant::now(), 0);
+                while let Some(bytes) = response.chunk().await.map_err(network_error)? {
                     count += bytes.len() as u64;
                     ensure!(count <= size, "Unexpected size for {name}");
-                    file.write_all(&bytes).await?;
-                    let current = (((done_before + count) * 100) / grand_total.max(1)).min(99) as u8;
-                    if current != last_pct {
-                        progress(current);
-                        last_pct = current;
-                    }
+                    file.write_all(&bytes).await.context("Writing download to disk")?;
+                    if let Some(p) = transfer.sample(count, false) { progress(p); }
                 }
                 file.flush().await?;
                 ensure!(count == size, "Incomplete download for {name} ({count}/{size} bytes)");
@@ -431,6 +484,10 @@ async fn download_one_verified(
         return Err(e);
     }
 
+    if transfer.sample.1 != size {
+        if let Some(p) = transfer.sample(size, true) { progress(p); }
+    }
+    progress(DownloadProgress::phase("Verifying SHA-256", name).at(done_before + size, grand_total, 0.));
     let valid = verify_file_sha256(stage.to_path_buf(), size, hash).await?;
     if !valid {
         let _ = tokio::fs::remove_file(stage).await;
@@ -440,18 +497,14 @@ async fn download_one_verified(
 }
 
 async fn atomic_replace(stage: &Path, dest: &Path) -> Result<()> {
-    #[cfg(windows)]
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(dest).await;
-    }
-    tokio::fs::rename(stage, dest).await?;
+    tokio::fs::rename(stage, dest).await.with_context(|| format!("Replacing {}. Close apps using this model and retry", dest.display()))?;
     Ok(())
 }
 
 async fn download_pinned_set(
     dir: &Path,
     files: &[PinnedFile],
-    progress: impl FnMut(u8) + Send,
+    progress: impl FnMut(DownloadProgress) + Send,
 ) -> Result<()> {
     download_pinned_set_with_client(&build_download_client(true)?, dir, files, RANGE_THRESHOLD, progress).await
 }
@@ -461,19 +514,19 @@ async fn download_pinned_set_with_client(
     dir: &Path,
     files: &[PinnedFile],
     range_threshold: u64,
-    mut progress: impl FnMut(u8) + Send,
+    mut progress: impl FnMut(DownloadProgress) + Send,
 ) -> Result<()> {
     tokio::fs::create_dir_all(dir).await?;
 
     let total: u64 = files.iter().map(|f| f.2).sum::<u64>().max(1);
     let mut received = 0u64;
-
+    let mut pending = Vec::new();
     for &(name, url, size, hash) in files {
         let dest = dir.join(name);
-        if verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false) {
+        progress(DownloadProgress::phase("Checking local file", name).at(received, total, 0.));
+        if verify_file_sha256(dest.clone(), size, hash).await.with_context(|| format!("Reading {}", dest.display()))? {
             received += size;
-            let pct = ((received * 100) / total).min(100) as u8;
-            progress(pct);
+            progress(DownloadProgress::phase("Verified", name).at(received, total, 0.));
             continue;
         }
         let stage = dir.join(format!("{name}.part"));
@@ -488,19 +541,21 @@ async fn download_pinned_set_with_client(
             total,
             range_threshold,
             &mut progress,
-        )
-        .await?;
-        atomic_replace(&stage, &dest).await?;
+        ).await.with_context(|| format!("Download failed for {name}"))?;
+        pending.push((stage, dest));
         received += size;
-        let pct = ((received * 100) / total).min(100) as u8;
-        progress(pct);
     }
-    progress(100);
+    // A network or checksum failure must leave the previously installed pack intact.
+    if !pending.is_empty() { progress(DownloadProgress::phase("Installing", "Verified files").at(total, total, 0.)); }
+    for (stage, dest) in pending {
+        atomic_replace(&stage, &dest).await?;
+    }
+    progress(DownloadProgress { percent: 100, ..DownloadProgress::phase("Ready", "Verified") });
     Ok(())
 }
 
 /// One-click SHA-256-verified installer for `Dive-Reflex-0.6B` (`Q4_K_M` + `dive_ril.gbnf`).
-pub async fn download_reflex(progress: impl FnMut(u8) + Send) -> Result<PathBuf> {
+pub async fn download_reflex(progress: impl FnMut(DownloadProgress) + Send) -> Result<PathBuf> {
     let dir = buadive_providers::reflex_pack_dir()
         .context("Missing local application folder for reflex-pack")?;
     download_pinned_set(&dir, &REFLEX_FILES, progress).await?;
@@ -509,7 +564,7 @@ pub async fn download_reflex(progress: impl FnMut(u8) + Send) -> Result<PathBuf>
 
 /// One-click SHA-256-verified installer for `OmniJev/OneJev-0.8B` (GGUF Q4_K_M + vision mmproj)
 /// into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`. Skips files already on disk with matching hash.
-pub async fn download_onejev(progress: impl FnMut(u8) + Send) -> Result<PathBuf> {
+pub async fn download_onejev(progress: impl FnMut(DownloadProgress) + Send) -> Result<PathBuf> {
     let dir = buadive_providers::onejev_pack_dir()
         .context("Missing local application folder for onejev-pack")?;
     download_pinned_set(&dir, &ONEJEV_FILES, progress).await?;
@@ -518,7 +573,7 @@ pub async fn download_onejev(progress: impl FnMut(u8) + Send) -> Result<PathBuf>
 
 /// One-click SHA-256-verified installer for unified `Dive-Vision-0.8B` (GGUF Q4_K_M + mmproj + GBNF)
 /// into `%LOCALAPPDATA%\BUADive-Computer\vision-pack\`.
-pub async fn download_dive_vision(progress: impl FnMut(u8) + Send) -> Result<PathBuf> {
+pub async fn download_dive_vision(progress: impl FnMut(DownloadProgress) + Send) -> Result<PathBuf> {
     let dir = buadive_providers::vision_pack_dir()
         .context("Missing local application folder for vision-pack")?;
     download_pinned_set(&dir, &DIVE_VISION_FILES, progress).await?;
@@ -526,10 +581,7 @@ pub async fn download_dive_vision(progress: impl FnMut(u8) + Send) -> Result<Pat
 }
 
 /// Downloads the unified `Dive-Vision-0.8B` Ultra-Fast local pack (620 MiB) with SHA-256 verification.
-pub async fn download_ultra_fast_packs(progress: impl FnMut(u8) + Send) -> Result<()> {
-    if ultra_fast_missing_mb() == 0 {
-        return Ok(());
-    }
+pub async fn download_ultra_fast_packs(progress: impl FnMut(DownloadProgress) + Send) -> Result<()> {
     download_dive_vision(progress).await?;
     Ok(())
 }
@@ -565,7 +617,8 @@ pub fn configure(cfg: &mut VoiceConfig, dir: &Path, model: SpeechModel) {
 /// These optional checkpoints ship as safetensors. Only activate a converted file
 /// after the same native runtime used for recognition has opened it successfully.
 #[cfg(windows)]
-pub async fn prepare_vietnamese(dir: PathBuf, dll: PathBuf, model: SpeechModel) -> Result<PathBuf> {
+pub async fn prepare_vietnamese(dir: PathBuf, dll: PathBuf, model: SpeechModel,
+    mut progress: impl FnMut(DownloadProgress) + Send) -> Result<PathBuf> {
     use std::os::windows::process::CommandExt;
     let key = match model {
         SpeechModel::CohereNanoVi => "cohere",
@@ -577,8 +630,12 @@ pub async fn prepare_vietnamese(dir: PathBuf, dll: PathBuf, model: SpeechModel) 
         15809813, "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f",
     );
     let tools = models_folder()?.join("converter");
-    download_pinned_set(&tools, &[UV], |_| {}).await?;
-    tokio::task::spawn_blocking(move || {
+    download_pinned_set(&tools, &[UV], |p| { if p.percent < 100 { progress(p); } }).await?;
+    progress(DownloadProgress::phase("Preparing converter", "Python and speech dependencies"));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
         std::fs::create_dir_all(&dir)?;
         let work = dir.join(format!("convert-{}", buadive_core::Uuid::new_v4()));
         std::fs::create_dir(&work)?;
@@ -589,16 +646,40 @@ pub async fn prepare_vietnamese(dir: PathBuf, dll: PathBuf, model: SpeechModel) 
             let script = work.join("prepare-vietnamese.py");
             std::fs::write(&script, include_str!("../../../scripts/prepare-vietnamese.py"))?;
             let stage = work.join(model.file_name());
-            let output = std::process::Command::new(uv)
+            let log = work.join("conversion.log");
+            let mut child = std::process::Command::new(uv)
                 .args(["run", "--no-config", "--python", "3.12", "--script"])
                 .arg(script).arg(key).arg(&stage).current_dir(&work)
                 .creation_flags(0x08000000) // CREATE_NO_WINDOW
-                .output().context("Could not launch uv")?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let reason = stderr.lines().rev().find(|s| !s.trim().is_empty()).unwrap_or("conversion failed");
-                anyhow::bail!("{}: {}", model.label(), reason.chars().take(240).collect::<String>());
+                .stdout(Stdio::piped()).stderr(std::fs::File::create(&log)?)
+                .spawn().context("Could not launch uv")?;
+            let mut file = "model.safetensors";
+            let stdout = child.stdout.take().context("Missing converter output")?;
+            for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+                let Some(msg) = line.strip_prefix("BUA ") else { continue };
+                let p = match msg {
+                    "weights" => DownloadProgress::phase("Connecting", file),
+                    "template" => {
+                        file = "cohere-transcribe-2.0-nano-BF16.gguf";
+                        DownloadProgress::phase("Connecting", file)
+                    }
+                    "verify" => DownloadProgress::phase("Verifying SHA-256", file),
+                    "convert" => DownloadProgress::phase("Converting to GGUF", model.file_name()),
+                    _ => {
+                        let parts: Vec<_> = msg.split_whitespace().collect();
+                        let ["bytes", n, total, rate] = parts.as_slice() else { continue };
+                        let (Ok(n), Ok(total), Ok(rate)) = (n.parse(), total.parse(), rate.parse()) else { continue };
+                        DownloadProgress::phase("Downloading", file).at(n, total, rate)
+                    }
+                };
+                let _ = tx.send(p);
             }
+            if !child.wait()?.success() {
+                let stderr = std::fs::read_to_string(log).unwrap_or_default();
+                let reason = stderr.lines().rev().find(|s| !s.trim().is_empty()).unwrap_or("conversion failed");
+                anyhow::bail!("{}: {}", model.label(), reason.split('?').next().unwrap_or_default().chars().take(360).collect::<String>());
+            }
+            let _ = tx.send(DownloadProgress::phase("Testing speech model", model.file_name()));
             drop(buadive_voice::TranscribeEngine::load(&dll, &stage, 2, false)?);
             let dest = dir.join(model.file_name());
             ensure!(!dest.exists(), "Model already installed. Select it again.");
@@ -607,14 +688,16 @@ pub async fn prepare_vietnamese(dir: PathBuf, dll: PathBuf, model: SpeechModel) 
         })();
         let _ = std::fs::remove_dir_all(work);
         result
-    }).await?
+    });
+    while let Some(p) = rx.recv().await { progress(p); }
+    worker.await?
 }
 
 /// Fast one-click download of just the pinned speech model (6-way parallel ranged + SHA-256)
 /// when transcribe.cpp and Silero VAD are already available on this machine.
 pub async fn download_model(
     model: SpeechModel,
-    progress: impl FnMut(u8) + Send,
+    progress: impl FnMut(DownloadProgress) + Send,
 ) -> Result<PathBuf> {
     let dir = models_folder()?;
     let pinned = model_file(model).context("This model requires local conversion")?;
@@ -652,7 +735,7 @@ fn unpack(archive: &Path, root: &Path) -> Result<()> {
 pub async fn download(
     dir: &Path,
     model: SpeechModel,
-    mut progress: impl FnMut(u8) + Send,
+    mut progress: impl FnMut(DownloadProgress) + Send,
 ) -> Result<()> {
     let client = build_download_client(true)?;
     tokio::fs::create_dir_all(dir).await?;
@@ -667,12 +750,12 @@ pub async fn download(
     for (name, url, size, hash) in files {
         let stage = dir.join(format!("{name}.part"));
         let dest = dir.join(name);
+        progress(DownloadProgress::phase("Checking local file", name).at(received, total, 0.));
         if !name.ends_with(".whl")
-            && verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false)
+            && verify_file_sha256(dest.clone(), size, hash).await.with_context(|| format!("Reading {}", dest.display()))?
         {
             received += size;
-            let pct = ((received * 100) / total).min(100) as u8;
-            progress(pct);
+            progress(DownloadProgress::phase("Verified", name).at(received, total, 0.));
             continue;
         }
         download_one_verified(
@@ -686,8 +769,8 @@ pub async fn download(
             total,
             RANGE_THRESHOLD,
             &mut progress,
-        )
-        .await?;
+        ).await.with_context(|| format!("Download failed for {name}"))?;
+        progress(DownloadProgress::phase("Installing", name).at(received + size, total, 0.));
         if name.ends_with(".whl") {
             let (source, root) = (stage.clone(), dir.to_owned());
             tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
@@ -696,17 +779,16 @@ pub async fn download(
             atomic_replace(&stage, &dest).await?;
         }
         received += size;
-        let pct = ((received * 100) / total).min(100) as u8;
-        progress(pct);
+
     }
     for name in REQUIRED {
         ensure!(dir.join(name).is_file(), "Missing {name} in voice pack");
     }
     #[cfg(windows)]
     if model.vietnamese_enhanced() {
-        prepare_vietnamese(dir.to_owned(), dir.join(TRANSCRIBE_LIB), model).await?;
+        prepare_vietnamese(dir.to_owned(), dir.join(TRANSCRIBE_LIB), model, &mut progress).await?;
     }
-    progress(100);
+    progress(DownloadProgress { percent: 100, ..DownloadProgress::phase("Ready", "Verified") });
     Ok(())
 }
 
@@ -715,7 +797,7 @@ pub async fn download(
 async fn verify_voice_pack() -> Result<()> {
     let path = std::env::temp_dir().join(format!("buadive-voice-test-{}", std::process::id()));
     std::fs::create_dir(&path)?;
-    download(&path, SpeechModel::Moonshine, |p| if p % 10 == 0 { println!("{p}%"); }).await?;
+    download(&path, SpeechModel::Moonshine, |p| println!("{}% {}", p.percent, p.details())).await?;
     check_pack(&path, SpeechModel::Moonshine)
 }
 
@@ -840,19 +922,18 @@ async fn parallel_ranged_downloader_assembles_verifies_retries_and_skips_existin
     let dir = std::env::temp_dir().join(format!("buadive-ranged-dl-{}", buadive_core::Uuid::new_v4()));
     let url: &'static str = Box::leak(format!("http://{addr}/model.gguf").into_boxed_str());
     let client = build_download_client(false).unwrap();
-    let seen_100 = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seen_cb = Arc::clone(&seen_100);
+    let mut events = Vec::new();
     let files = [("model.gguf", url, payload.len() as u64, expected_hash)];
 
     // Threshold = 16 KiB forces 6-way parallel ranged download on our 96 KiB payload + retry!
-    download_pinned_set_with_client(&client, &dir, &files, 16 * 1024, move |p| {
-        if p == 100 {
-            seen_cb.store(true, Ordering::Relaxed);
-        }
-    })
-    .await
-    .unwrap();
-    assert!(seen_100.load(Ordering::Relaxed));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.gguf"), vec![0u8; payload.len()]).unwrap();
+    download_pinned_set_with_client(&client, &dir, &files, 16 * 1024, |p| events.push(p)).await.unwrap();
+    assert_eq!(events.last().unwrap().percent, 100);
+    assert!(events[..events.len()-1].iter().all(|p| p.percent < 100));
+    assert!(events.iter().any(|p| p.phase == "Downloading" && p.file == "model.gguf"
+        && p.bytes == payload.len() as u64 && p.speed > 0.0 && p.details().contains("MB/s")));
+    assert!(events.iter().any(|p| p.phase == "Verifying SHA-256"));
     assert_eq!(std::fs::read(dir.join("model.gguf")).unwrap(), payload);
     assert!(!dir.join("model.gguf.part").exists());
     let count_after_first = req_count.load(Ordering::SeqCst);
@@ -864,7 +945,13 @@ async fn parallel_ranged_downloader_assembles_verifies_retries_and_skips_existin
 
     // Bad hash MUST fail cleanly and remove .part without corrupting destination
     let bad = [("bad.gguf", url, payload.len() as u64, "0000000000000000000000000000000000000000000000000000000000000000")];
-    assert!(download_pinned_set_with_client(&client, &dir, &bad, 16 * 1024, |_| {}).await.is_err());
+    let err = download_pinned_set_with_client(&client, &dir, &bad, 16 * 1024, |p| assert!(p.percent < 100)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("SHA-256"));
+    let old = dir.join("legacy.gguf");
+    std::fs::write(&old, b"old").unwrap();
+    let mixed = [("legacy.gguf", url, payload.len() as u64, expected_hash), bad[0]];
+    assert!(download_pinned_set_with_client(&client, &dir, &mixed, u64::MAX, |_| {}).await.is_err());
+    assert_eq!(std::fs::read(old).unwrap(), b"old");
     assert!(!dir.join("bad.gguf").exists());
     assert!(!dir.join("bad.gguf.part").exists());
 

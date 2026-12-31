@@ -224,24 +224,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             ));
         }
         let reflex_row = if let Some(p) = s.reflex_installing {
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(12.0)
-                .child(
-                    text(format!("Installing Dive Reflex 0.6B · {p}%"))
-                        .font(inter_style(12.5, 500.0).lh(16.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    row()
-                        .w(140.0)
-                        .h(5.0)
-                        .radius(2.5)
-                        .fill(bg_hover())
-                        .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
-                )
+            crate::companion::transfer_status(p)
         } else if reflex_status.model_path.is_none() {
             let sub = s.reflex_error.clone().unwrap_or_else(|| {
                 format!(
@@ -295,24 +278,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             )
         };
         let onejev_row = if let Some(p) = s.onejev_installing {
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .gap(12.0)
-                .child(
-                    text(format!("Installing OneJev-0.8B (Vision + Text) · {p}%"))
-                        .font(inter_style(12.5, 500.0).lh(16.0))
-                        .color(text_primary()),
-                )
-                .child(
-                    row()
-                        .w(140.0)
-                        .h(5.0)
-                        .radius(2.5)
-                        .fill(bg_hover())
-                        .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
-                )
+            crate::companion::transfer_status(p)
         } else if !onejev_status.is_installed() {
             let sub = s.onejev_error.clone().unwrap_or_else(|| {
                 format!(
@@ -365,11 +331,12 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 k,
             )
         };
-        let local_models = if onejev_status.is_unified_vision && onejev_status.is_installed() {
+        let unified = onejev_status.is_unified_vision && onejev_status.is_installed();
+        let mut local_models = if unified {
             let summary = onejev_status.summary();
             let enabled = s.cfg_snapshot.local_reflex_enabled || s.cfg_snapshot.onejev_enabled;
             col().w_full().gap(12.).child(toggle_row(
-                "Dive Vision 0.8B (Unified)",
+                "Dive Vision 0.8B · Unified",
                 &summary,
                 enabled,
                 "sw-dive-vision",
@@ -383,24 +350,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             ))
         } else if reflex_status.model_path.is_none() && !onejev_status.is_installed() {
             let vision_row = if let Some(p) = s.ultra_fast_installing {
-                row()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        text(format!("Installing Dive Vision 0.8B · {p}%"))
-                            .font(inter_style(12.5, 500.0).lh(16.0))
-                            .color(text_primary()),
-                    )
-                    .child(
-                        row()
-                            .w(140.0)
-                            .h(5.0)
-                            .radius(2.5)
-                            .fill(bg_hover())
-                            .child(el().w(1.4 * p as f32).h(5.0).radius(2.5).fill(text_primary())),
-                    )
+                crate::companion::transfer_status(p)
             } else {
                 let sub = s.ultra_fast_error.clone().unwrap_or_else(|| {
                     format!(
@@ -420,7 +370,7 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                             .min_w(0.0)
                             .gap(2.0)
                             .child(
-                                text("Dive Vision 0.8B (Unified)")
+                                text("Dive Vision 0.8B · Unified")
                                     .font(inter_style(12.5, 500.0).lh(16.0))
                                     .color(text_primary()),
                             )
@@ -468,6 +418,22 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 },
                 k,
             ));
+        if unified || reflex_status.model_path.is_some() || onejev_status.is_installed() {
+            if let Some(p) = s.ultra_fast_installing {
+                local_models = local_models.child(crate::companion::transfer_status(p));
+            } else {
+                if let Some(error) = &s.ultra_fast_error {
+                    local_models = local_models.child(field_label(error).w_full().color(warning_color()));
+                }
+                let label = if unified { "Check and update" } else { "Install Dive Vision" };
+                local_models = local_models.child(row().w_full().gap(12.).items_center()
+                    .child(field_label("Dive Vision v2.5 · GGUF Q4_K_M · Only changed files download.").grow(1.).shrink().min_w(0.))
+                    .child(Button::new(label).variant(ButtonVariant::Neutral).control_size(ControlSize::Small)
+                        .disabled(s.live_status.running || s.reflex_installing.is_some() || s.onejev_installing.is_some())
+                        .on_press(|s: &mut CompanionState| s.install_ultra_fast_packs(false))
+                        .build(k).key("btn-update-dive-vision")));
+            }
+        }
         (options, local_models)
     };
 
@@ -579,13 +545,7 @@ pub(super) fn ultra_fast_card(
             .child(super::super::shell::ultra_fast_switch(s, k, "sw-ultra-fast")));
 
     if let Some(p) = s.ultra_fast_installing {
-        let progress = p.min(100);
-        card = card.child(col().w_full().gap(8.)
-            .child(row().w_full().items_center().justify_between()
-                .child(field_label("Downloading local models"))
-                .child(field_label(&format!("{progress}%"))))
-            .child(row().w_full().h(4.).radius(2.).fill(bg_hover())
-                .child(el().w_frac(f32::from(progress) / 100.).h_full().radius(2.).fill(accent()))));
+        card = card.child(crate::companion::transfer_status(p));
     } else if active && !all_ready {
         let missing_mb = crate::install::ultra_fast_missing_mb();
         let needs_pack = missing_mb > 0;

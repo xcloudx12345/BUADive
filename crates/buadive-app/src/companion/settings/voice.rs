@@ -260,7 +260,7 @@ fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .child(text("Piper · Lessac, English · 86 MB. Runs locally. The mic listens for “shush” or “quiet” during playback.")
             .w_full().wrap().font(inter_style(12.5, 420.).lh(18.)).color(text_dim())));
     match &s.speech_pack {
-        SpeechPack::Installing(percent) => line.child(field_label(&format!("Installing {percent}%"))),
+        SpeechPack::Installing(p) => col().w_full().gap(8.).child(line).child(crate::companion::transfer_status(*p)),
         status => {
             let failed = matches!(status, SpeechPack::Failed(_));
             let action = Button::new(if failed { "Retry" } else { "Install and enable" })

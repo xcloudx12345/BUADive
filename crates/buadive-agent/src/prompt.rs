@@ -262,6 +262,9 @@ pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String
     if hay.contains("google docs") || hay.contains("docs.google") || hay.contains("docs.new") || hay.contains("essay") {
         parts.push(ADDENDUM_DOCS);
     }
+    if hay.contains("youtube") {
+        parts.push("[YOUTUBE] For quality, click the named player Settings / Cài đặt button once. Windows reveals it before clicking when mouse use is allowed. Inspect after each action. If expanded, use Quality / Chất lượng directly. If resolution radio items are visible, choose the requested current ID immediately. Never click the player, autoplay or gear to reveal an already open menu. If the list is missing, inspect again before toggling. Verify the Quality label or selected radio before reporting success. Screenshot resolution is unrelated to playback quality.");
+    }
     if hay.contains("whatsapp") {
         parts.push(ADDENDUM_WHATSAPP);
     }

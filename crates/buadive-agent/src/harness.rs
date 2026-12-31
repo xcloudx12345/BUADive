@@ -662,6 +662,7 @@ impl AgentHarness {
         #[cfg(not(target_os = "linux"))]
         let silent = false;
         let mut final_summary = String::new();
+        let mut questions_asked = 0u8;
         let mut steps_taken = 0usize;
         let mut task_actions_taken = 0usize;
         let mut committed_prefix = String::new();
@@ -3117,6 +3118,9 @@ impl AgentHarness {
                 turn_prompt.push_str("\nAn identical frame was omitted. Reuse the previous image in this context.\n");
             }
             saw_visual_on_last_turn = requested > 0;
+            if cfg!(windows) && !cfg.hide_notch && pinned_hwnd.is_none() && input.is_final && questions_asked < 2 {
+                turn_prompt.push_str("\nIf an essential choice is genuinely ambiguous after inspection, pause before acting. Return only a done decision with summary starting [ASK] followed by one short question in the user's language and concrete choices. The UI waits for an answer. Never ask for secrets or use this for approval. Do not ask about details you can inspect.\n");
+            }
             let lazy_addendum = if !native_form && !paint_plan && !reviewing_paint {
                 let (p, t) = last_snap
                     .as_ref()
@@ -3987,6 +3991,71 @@ impl AgentHarness {
                             &run_id,
                             TraceEvent::new(step, TraceEventKind::ModelThought, "Plan Thought", th),
                         );
+                    }
+                    if cfg!(windows) && !cfg.hide_notch && pinned_hwnd.is_none() && input.is_final {
+                        if let Some(question) = clarification(&summary) {
+                            if questions_asked >= 2 {
+                                final_summary = question.to_owned();
+                                final_success = false;
+                                break 'planning;
+                            }
+                            questions_asked += 1;
+                            {
+                                let mut st = self.live_status.write();
+                                st.activity = Activity::Watching;
+                                st.tool_caption = None;
+                                st.thinking_text.clear();
+                                st.tool_text.clear();
+                                st.status_text = question.into();
+                                st.publish_positioned_reply(&format!("[ASK] {question}"), None);
+                            }
+                            self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                                "Waiting for your answer", question));
+                            let answer = tokio::select! {
+                                biased;
+                                _ = self.hub.cancelled() => None,
+                                reply = tokio::time::timeout(Duration::from_secs(180), async {
+                                    while let Some(ev) = next_user_intent(steer_rx, &input).await {
+                                        if ev.is_final && !ev.text.trim().is_empty() && (ev.text_changed || ev.utterance != input.utterance || ev.session != input.session)
+                                            && !agenda::is_stale_revision(&input, &ev) { return Some(ev); }
+                                    }
+                                    None
+                                }) => reply.ok().flatten(),
+                            };
+                            {
+                                let mut st = self.live_status.write();
+                                st.output_text.clear();
+                                st.output_updated_at = None;
+                                st.status_text.clear();
+                                st.activity = Activity::Reading;
+                            }
+                            if self.hub.is_cancelled() { continue 'planning; }
+                            let Some(answer) = answer else {
+                                final_summary = format!("No answer received. Stopped. {question}");
+                                final_success = false;
+                                break 'planning;
+                            };
+                            if matches!(answer.text.trim().to_lowercase().as_str(), "cancel" | "stop" | "hủy" | "huỷ" | "dừng") {
+                                self.hub.request_cancel();
+                                continue 'planning;
+                            }
+                            self.hub.bump_intent_generation();
+                            let updated = format!("{}\nQuestion: {}\nUser answer: {}", input.text, question, answer.text.trim());
+                            input = answer;
+                            input.text = updated;
+                            self.traces.update_goal(&run_id, &input.text);
+                            self.live_status.write().goal = input.text.clone();
+                            committed_prefix.clear();
+                            pending_images.clear();
+                            last_snap = tokio::select! {
+                                biased;
+                                _ = self.hub.cancelled() => continue 'planning,
+                                snap = self.executor.uia.snapshot_foreground(120) => snap.ok(),
+                            };
+                            progress = Progress::default();
+                            recovery_note = "Resume using the user's answer and a fresh screen. Keep prior constraints. A clarification never grants approval.".into();
+                            continue 'planning;
+                        }
                     }
                     // Reject empty/ellipsis placeholder done responses (e.g. model echoing "...")
                     // so they NEVER pollute session history or skip requested actions!
@@ -7338,7 +7407,20 @@ fn should_prewarm_standby_session(turns_in_session: usize, precompact_trigger_tu
     turns_in_session + 1 >= precompact_trigger_turn
 }
 
+fn clarification(summary: &str) -> Option<&str> {
+    let question = summary.trim().strip_prefix("[ASK]")?.trim();
+    (!question.is_empty()).then_some(question)
+}
+
+#[test]
+fn explicit_clarification_only() {
+    assert_eq!(clarification(" [ASK] Tab nào? "), Some("Tab nào?"));
+    assert_eq!(clarification("[ASK]  "), None);
+    assert_eq!(clarification("Typed 'Who is this?'"), None);
+}
+
 fn is_clarification_or_incomplete(summary: &str) -> bool {
+    if clarification(summary).is_some() { return true; }
     let s = summary.trim();
     let low = s.to_ascii_lowercase();
     s.ends_with('?')

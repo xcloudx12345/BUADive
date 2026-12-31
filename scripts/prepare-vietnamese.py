@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from tqdm.auto import tqdm
 from urllib.request import urlopen
 
 from huggingface_hub import HfApi, hf_hub_download
@@ -39,15 +41,39 @@ PINS = {
 }
 
 
+class ModelProgress(tqdm):
+    """Emit one short record per sample, even when uv has no terminal."""
+    def __init__(self, *args, **kwargs):
+        kwargs.pop("name", None)
+        kwargs["disable"] = False
+        super().__init__(*args, **kwargs)
+        self.sample = (time.monotonic(), self.n)
+
+    def display(self, *args, **kwargs):
+        pass
+
+    def update(self, n=1):
+        result = super().update(n)
+        now = time.monotonic()
+        elapsed = now - self.sample[0]
+        if self.total and (elapsed >= 0.25 or self.n >= self.total):
+            speed = max(0, self.n - self.sample[1]) / max(0.001, elapsed)
+            print(f"BUA bytes {int(self.n)} {int(self.total)} {int(speed)}", flush=True)
+            self.sample = (now, self.n)
+        return result
+
+
 def cohere_weights(script, src, stage):
     # Preserve the native frontend, tokenizer and alignment tables. Write every
     # learned tensor through transcribe.cpp's own mapping into a private copy.
     import numpy as np
     from gguf import GGUFReader
     from safetensors import safe_open
+    print("BUA template", flush=True)
     template = hf_hub_download("handy-computer/cohere-transcribe-2.0-nano-gguf",
                                "cohere-transcribe-2.0-nano-BF16.gguf",
-                               revision="e964315c3683c5c767418452ccce0819f455ac11", token=False)
+                               revision="e964315c3683c5c767418452ccce0819f455ac11", token=False, tqdm_class=ModelProgress)
+    print("BUA convert", flush=True)
     shutil.copyfile(template, stage)
     converter = runpy.run_path(str(script))
     mapping = converter["tensor_map"](converter["read_hparams"](src))
@@ -106,10 +132,13 @@ def prepare(key, out):
                 dest = src / f.rfilename
                 dest.parent.mkdir(exist_ok=True)
                 shutil.copyfile(cached, dest)
-        source = hf_hub_download(repo, weights.rfilename, revision=info.sha, token=False)
+        print("BUA weights", flush=True)
+        source = hf_hub_download(repo, weights.rfilename, revision=info.sha, token=False, tqdm_class=ModelProgress)
+        print("BUA verify", flush=True)
         with open(source, "rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise ValueError(f"SHA-256 mismatch for {repo}")
+        print("BUA convert", flush=True)
         import torch
         from safetensors.torch import load_file, save_file
         tensors = load_file(source, device="cpu")
@@ -149,4 +178,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not sys.flags.utf8_mode:
         sys.exit(subprocess.call([sys.executable, "-X", "utf8", *sys.argv]))
-    prepare(args.model, args.output.resolve())
+    try:
+        prepare(args.model, args.output.resolve())
+    except Exception as exc:
+        # Avoid passing signed CDN query parameters to the UI.
+        reason = str(exc).split("?", 1)[0].replace(chr(10), " ")
+        sys.exit(f"{type(exc).__name__}: {reason[:350]}")

@@ -557,6 +557,8 @@ unsafe extern "system" fn notch_wnd_proc(
                             let _ = TrackMouseEvent(&mut tme);
                         }
                         st.tracking_mouse = true;
+                        st.last_interaction = Instant::now();
+                        start_animation(hwnd, st);
                     }
                     let prev_row = st.hovered_row;
                     let prev_stop = st.hovered_stop;
@@ -581,6 +583,8 @@ unsafe extern "system" fn notch_wnd_proc(
                 let mut guard = state_slot().lock();
                 if let Some(st) = guard.as_mut() {
                     st.tracking_mouse = false;
+                    st.last_interaction = Instant::now();
+                    start_animation(hwnd, st);
                     let had = st.hovered_row.is_some() || st.hovered_stop || st.hovered_hide;
                     st.hovered_row = None;
                     st.hovered_stop = false;

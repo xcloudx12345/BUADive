@@ -40,8 +40,9 @@ fn complete(dir: &Path) -> bool {
         })
 }
 
-pub async fn install(dir: PathBuf, mut progress: impl FnMut(u8) + Send) -> Result<()> {
-    download_pinned_set(&dir, &FILES, |p| progress(p.min(98))).await?;
+pub async fn install(dir: PathBuf, mut progress: impl FnMut(super::DownloadProgress) + Send) -> Result<()> {
+    download_pinned_set(&dir, &FILES, |p| progress(super::DownloadProgress { percent: p.percent.min(98), ..p })).await?;
+    progress(super::DownloadProgress::phase("Extracting", "Piper runtime"));
     tokio::task::spawn_blocking(move || -> Result<()> {
         let mut archive = zip::ZipArchive::new(std::fs::File::open(dir.join("runtime.zip"))?)?;
         archive.extract(&dir)?;
@@ -53,6 +54,6 @@ pub async fn install(dir: PathBuf, mut progress: impl FnMut(u8) + Send) -> Resul
         Ok(())
     })
     .await??;
-    progress(100);
+    progress(super::DownloadProgress { percent: 100, ..super::DownloadProgress::phase("Ready", "Piper") });
     Ok(())
 }

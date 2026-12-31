@@ -130,20 +130,20 @@ static ICON_EXTERNAL: Icon = Icon {
 };
 
 // Companion palette. The overlay owns its own colours and text metrics.
-fn bg_void() -> Color { Color::srgb(0x000000) }
-fn bg_sidebar() -> Color { Color::srgb(0x050506) }
-fn bg_surface() -> Color { Color::srgb(0x09090B) }
-fn bg_elevated() -> Color { Color::srgb(0x111113) }
-fn bg_hover() -> Color { Color::srgb(0x1C1C1F) }
-fn bg_code() -> Color { Color::srgb(0x040405) }
-fn border_subtle() -> Color { Color::srgb(0x1D1D20) }
-fn border_strong() -> Color { Color::srgb(0x303034) }
-fn text_primary() -> Color { Color::srgb(0xF4F4F5) }
-fn text_muted() -> Color { Color::srgb(0xB8B8C0) }
-fn text_dim() -> Color { Color::srgb(0x94949D) }
-fn accent() -> Color { Color::srgb(0xE4E4E7) }
-fn success_color() -> Color { Color::srgb(0x81D7BC) }
-fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
+fn bg_void() -> Color { Color::srgb(0x101925) }
+fn bg_sidebar() -> Color { Color::srgb(0x101D30) }
+fn bg_surface() -> Color { Color::srgb(0x192739) }
+fn bg_elevated() -> Color { Color::srgb(0x23354B) }
+fn bg_hover() -> Color { Color::srgb(0x30445B) }
+fn bg_code() -> Color { Color::srgb(0x0C1623) }
+fn border_subtle() -> Color { Color::srgb(0x304459) }
+fn border_strong() -> Color { Color::srgb(0x465D76) }
+fn text_primary() -> Color { Color::srgb(0xF2F7FF) }
+fn text_muted() -> Color { Color::srgb(0xC6D5E6) }
+fn text_dim() -> Color { Color::srgb(0xA3B6CB) }
+fn accent() -> Color { Color::srgb(0x98DAFF) }
+fn success_color() -> Color { Color::srgb(0x80E6C1) }
+fn warning_color() -> Color { Color::srgb(0xFFB99F) }
 
 fn run_color(success: Option<bool>) -> Color {
     match success {
@@ -227,7 +227,7 @@ fn write_clipboard(text: &str) -> Result<(), arboard::Error> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 enum SpeechPack {
     Missing,
-    Installing(u8),
+    Installing(crate::install::DownloadProgress),
     Ready,
     Failed(String),
 }
@@ -287,15 +287,15 @@ pub struct CompanionState {
     remove_confirm: bool,
     discovery_version: u64,
     connection_note: Option<String>,
-    installing: Option<u8>,
+    installing: Option<crate::install::DownloadProgress>,
     setup_error: Option<String>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     speech_pack: SpeechPack,
-    onejev_installing: Option<u8>,
+    onejev_installing: Option<crate::install::DownloadProgress>,
     onejev_error: Option<String>,
-    reflex_installing: Option<u8>,
+    reflex_installing: Option<crate::install::DownloadProgress>,
     reflex_error: Option<String>,
-    ultra_fast_installing: Option<u8>,
+    ultra_fast_installing: Option<crate::install::DownloadProgress>,
     ultra_fast_error: Option<String>,
     setup_page: Option<usize>,
     intro_seconds: f32,
@@ -875,14 +875,16 @@ impl CompanionState {
             && ((model != SpeechModel::Cohere2Nano && !model.vietnamese_enhanced()) || dll_supports_cohere2);
         #[cfg(windows)]
         let speech_dll = dll_path.to_owned();
-        self.installing = Some(0);
+        self.installing = Some(crate::install::DownloadProgress::phase("Preparing", "Speech runtime"));
         self.setup_error = None;
         deps.runtime.spawn(async move {
             let result = if runtime_ready && model.vietnamese_enhanced() {
                 #[cfg(windows)]
                 { async {
                     let dir = crate::install::models_folder()?;
-                    let path = crate::install::prepare_vietnamese(dir, speech_dll, model).await?;
+                    let path = crate::install::prepare_vietnamese(dir, speech_dll, model, |p| {
+                        handle.update(move |s, _| s.installing = Some(p));
+                    }).await?;
                     Ok::<_, anyhow::Error>((None, Some(path)))
                 }.await }
                 #[cfg(not(windows))]
@@ -945,7 +947,7 @@ impl CompanionState {
     fn install_reflex(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.reflex_installing.is_some() || self.ultra_fast_installing.is_some() { return; }
-        self.reflex_installing = Some(0);
+        self.reflex_installing = Some(crate::install::DownloadProgress::phase("Preparing", "Dive Reflex"));
         self.reflex_error = None;
         let warm_reflex = deps.harness.local_reflex.clone();
         deps.runtime.spawn(async move {
@@ -979,7 +981,7 @@ impl CompanionState {
         if self.ultra_fast_installing.is_some() || self.reflex_installing.is_some() || self.onejev_installing.is_some() {
             return;
         }
-        self.ultra_fast_installing = Some(0);
+        self.ultra_fast_installing = Some(crate::install::DownloadProgress::phase("Preparing", "Dive Vision v2.5 · llama.cpp"));
         self.ultra_fast_error = None;
         let warm_reflex = deps.harness.local_reflex.clone();
         deps.runtime.spawn(async move {
@@ -1005,7 +1007,7 @@ impl CompanionState {
                             s.cfg_snapshot.onejev_enabled = true;
                             s.commit_config(true);
                         }
-                        s.toast = Some("Dive Vision 0.8B installed and ready".into());
+                        s.toast = Some("Dive Vision v2.5 GGUF verified · Restart BUA Dive to reload it".into());
                     }
                     Err(e) => {
                         s.ultra_fast_error = Some(format!("{e:#}"));
@@ -1031,7 +1033,7 @@ impl CompanionState {
         use crate::install::piper;
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if matches!(self.speech_pack, SpeechPack::Installing(_)) { return; }
-        self.speech_pack = SpeechPack::Installing(0);
+        self.speech_pack = SpeechPack::Installing(crate::install::DownloadProgress::phase("Preparing", "Piper"));
         deps.runtime.spawn(async move {
             let result = async {
                 piper::install(piper::directory()?, |percent| {
@@ -1051,7 +1053,7 @@ impl CompanionState {
     fn install_onejev(&mut self) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.onejev_installing.is_some() || self.ultra_fast_installing.is_some() { return; }
-        self.onejev_installing = Some(0);
+        self.onejev_installing = Some(crate::install::DownloadProgress::phase("Preparing", "OneJev"));
         self.onejev_error = None;
         deps.runtime.spawn(async move {
             let result = crate::install::download_onejev(|percent| {
@@ -1477,18 +1479,21 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     let k = companion_kit();
 
     let layout = layout::Layout::new(cx.window_size());
+    let glass = (cx.window_backdrop().is_active() || cfg!(target_os = "macos"))
+        && !cx.system_reduced_transparency();
+    let surface = if glass { bg_void().alpha(0.76) } else { bg_void() };
     let root = col().w_full().h_full();
     let insets = cx.chrome_insets();
     let leading = if layout.compact || s.setup_page.is_some() { insets.leading } else { 0. };
     let titlebar = shell::build_custom_titlebar(s, leading, insets.trailing);
     if let Some(page) = s.setup_page {
-        return root.fill(bg_void())
+        return root.fill(surface)
             .child(titlebar)
             .child(welcome::welcome(s, page, &k, cx.window_size()).grow(1.).shrink().min_h(0.));
     }
 
     let mut content = col().key("workspace").grow(1.).shrink().min_w(0.).h_full()
-        .fill(bg_void()).child(titlebar);
+        .fill(surface).child(titlebar);
     if layout.compact {
         content = content.child(layout::navigation(s));
         if s.menu_open {
@@ -1517,18 +1522,29 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     if layout.compact {
         root.child(content)
     } else {
-        let glass = (cx.window_backdrop().is_active() || cfg!(target_os = "macos"))
-            && !cx.system_reduced_transparency();
         let sidebar = shell::build_sidebar(s, &k, glass, cfg!(target_os = "macos"));
         row().w_full().h_full().child(sidebar).child(content)
     }
 }
 
 fn section_card(title: &str, content: El) -> El {
-    col().w_full().gap(13.).px(19.).py(18.).radius(14.)
-        .fill(bg_surface()).border(1., border_subtle())
+    col().w_full().gap(14.).px(20.).py(18.).radius(19.)
+        .fill(bg_surface().alpha(0.83)).border(1., text_primary().alpha(0.13))
         .child(text(title.to_owned()).font(inter_style(16., 570.).lh(22.)).color(text_primary()))
         .child(content)
+}
+
+fn transfer_status(p: crate::install::DownloadProgress) -> El {
+    let mut panel = col().w_full().gap(5.0)
+        .child(row().w_full().items_center().justify_between()
+            .child(text(p.phase).font(inter_style(13., 560.).lh(18.)).color(text_primary()))
+            .child(text(if p.total > 0 || p.percent == 100 { format!("{}%", p.percent) } else { "…".into() })
+                .font(inter_style(13., 560.).lh(18.)).color(accent())));
+    if p.total > 0 {
+        panel = panel.child(row().w_full().h(5.).radius(2.5).fill(bg_hover())
+            .child(el().w_frac(f32::from(p.percent) / 100.).h_full().radius(2.5).fill(accent())));
+    }
+    panel.child(text(p.details()).w_full().wrap().font(inter_style(12., 440.).lh(16.)).color(text_muted()))
 }
 
 fn field_label(label: &str) -> El {
@@ -1536,7 +1552,7 @@ fn field_label(label: &str) -> El {
 }
 
 fn pill_badge(label: &str, color: Color) -> El {
-    row().px(8.).py(4.).radius(6.).fill(color.alpha(0.08))
+    row().px(9.).py(4.).radius(12.).fill(color.alpha(0.12))
         .child(text(label.to_owned()).font(inter_style(12., 510.).lh(15.)).color(color))
 }
 
@@ -1713,7 +1729,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         .titlebar(titlebar)
         .on_key_capture(handle_key_capture)
         .on_close_request(handle_close_request);
-    // Keep the workspace opaque. Only the sidebar reveals the system surface.
+    // Let the system material show through tinted panes when transparency is available.
     #[cfg(windows)]
     let app = app.transparent(true).window_backdrop(rune::WindowBackdrop::Acrylic);
     #[cfg(target_os = "linux")]
@@ -2450,7 +2466,7 @@ mod tests {
             assert_eq!(rt.state.settings_page, 1);
             assert!(rt.find("banner-install-speech").is_some());
 
-            rt.state.installing = Some(42);
+            rt.state.installing = Some(crate::install::DownloadProgress::phase("Checking", "Speech"));
             rt.invalidate();
             rt.frame(0.1);
             assert!(rt.find("speech-model-banner").is_some());
