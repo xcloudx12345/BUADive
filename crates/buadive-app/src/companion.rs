@@ -2843,6 +2843,10 @@ mod tests {
         rt.click_by_role("option", "Moonshine Medium (English) · Retired");
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
+        // The install banner changes the viewport after selecting an absent model.
+        let cohere = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
+        rt.update(|_, tx| tx.scroll_into_view(cohere));
+        rt.frame(0.4);
         // Clicking Cohere switches right back to main.
         rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
@@ -2855,12 +2859,18 @@ mod tests {
             let mut state = CompanionState::preview_demo();
             state.tab = ActiveTab::Models;
             state.settings_page = 1;
-            let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+            let mut rt = preview_runtime(state, (1140., 720.), 1.);
             rt.frame(0.);
+            let key = format!("speech-{}", model.file_name());
+            rt.update(|_, tx| tx.scroll_into_view(key));
+            rt.frame(0.4);
             rt.click(&format!("speech-{}", model.file_name()));
             rt.frame(0.25);
             assert_eq!(rt.state.speech_model, model);
             assert!(rt.state.installing.is_none());
+            let cohere = format!("speech-{}", SpeechModel::Cohere2Nano.file_name());
+            rt.update(|_, tx| tx.scroll_into_view(cohere));
+            rt.frame(0.4);
             rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
             assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
         }
