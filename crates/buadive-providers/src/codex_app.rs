@@ -710,7 +710,14 @@ impl WarmCodexClient {
                 }
             }
 
-            let wait_res = tokio::time::timeout(Duration::from_secs(45), done_rx).await;
+            let turn_timeout = if matches!(req.effort, ReasoningEffort::None | ReasoningEffort::Low)
+                && req.images.is_empty()
+            {
+                Duration::from_secs(24)
+            } else {
+                Duration::from_secs(45)
+            };
+            let wait_res = tokio::time::timeout(turn_timeout, done_rx).await;
             let done = match wait_res {
                 Ok(Ok(d)) => d,
                 Ok(Err(_)) => {
@@ -724,7 +731,10 @@ impl WarmCodexClient {
                     self.turn_done_notify.notify_waiters();
                     let _ = collector.await;
                     self.shutdown().await;
-                    return Err(anyhow!("Codex took more than 45 seconds to respond"));
+                    return Err(anyhow!(
+                        "Codex took more than {} seconds to respond",
+                        turn_timeout.as_secs()
+                    ));
                 }
             };
 

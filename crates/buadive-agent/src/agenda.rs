@@ -91,22 +91,34 @@ pub(crate) fn is_ephemeral_paused_goal(goal: &str) -> bool {
     {
         return true;
     }
-    [
-        "bro ",
-        "bro,",
-        "no bro",
-        "literally there",
-        "i told you",
-        "don't click",
-        "not click",
-        "hello",
-        "hi",
-        "hey",
-        "oh, that's",
-        "that's a very",
-    ]
-    .iter()
-    .any(|p| low == p.trim() || low.starts_with(p) || low.contains(p))
+    if words.len() <= 3
+        && matches!(
+            low.as_str(),
+            "hello" | "hi" | "hey" | "hi there" | "hey there" | "hello there"
+        )
+    {
+        return true;
+    }
+    // Only treat short complaints/banter as ephemeral; never drop substantive multi-clause
+    // goals (e.g. "Take crops of five comments... which you opened") via substring matches!
+    if words.len() <= 10
+        && [
+            "bro ",
+            "bro,",
+            "no bro",
+            "literally there",
+            "i told you",
+            "don't click",
+            "not click",
+            "oh, that's",
+            "that's a very",
+        ]
+        .iter()
+        .any(|p| low == p.trim() || low.starts_with(p) || low.contains(p))
+    {
+        return true;
+    }
+    false
 }
 
 /// True when a replacement command explicitly pivots away from the prior workflow
@@ -823,6 +835,13 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             }
         }
     }
+    let same_live_utterance = !active.is_final
+        && active.session.is_some()
+        && active.session == ev.session
+        && active.utterance.is_some()
+        && active.utterance == ev.utterance;
+    let active_clean = clean(&active.text);
+
     for phrase in [
         "scratch everything",
         "scratch all",
@@ -885,6 +904,16 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             if is_filler_tail {
                 return Some(Change::Discard);
             }
+            // If this SAME live utterance already replaced the prior task on an earlier partial,
+            // extend it smoothly in place instead of firing consecutive Replace resets!
+            if same_live_utterance
+                && !active_clean.is_empty()
+                && (rest_clean == active_clean
+                    || rest_clean.starts_with(&active_clean)
+                    || text.starts_with(&active_clean))
+            {
+                return None;
+            }
             let mut next = ev.clone();
             // Keep the user's original casing for paths and text to type.
             if let Some(index) = ev.text.to_ascii_lowercase().rfind(rest_clean) {
@@ -902,6 +931,13 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         return match pivot {
             None => Some(Change::Discard),
             Some(tail) => {
+                let tail_norm = clean(&tail);
+                if same_live_utterance
+                    && !active_clean.is_empty()
+                    && (tail_norm == active_clean || tail_norm.starts_with(&active_clean))
+                {
+                    return None;
+                }
                 let mut next = ev.clone();
                 next.text = tail;
                 next.word_count = next.text.split_whitespace().count();
@@ -918,16 +954,10 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         if tail.is_empty() {
             return Some(Change::Discard);
         }
-        let same_live_utterance = !active.is_final
-            && active.session.is_some()
-            && active.session == ev.session
-            && active.utterance.is_some()
-            && active.utterance == ev.utterance;
         if same_live_utterance {
-            let active_norm = clean(&active.text);
             let tail_norm = clean(&tail);
-            if !active_norm.is_empty()
-                && (tail_norm == active_norm || tail_norm.starts_with(&active_norm))
+            if !active_clean.is_empty()
+                && (tail_norm == active_clean || tail_norm.starts_with(&active_clean))
             {
                 return None;
             }
@@ -1046,6 +1076,11 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
         "actually make ",
         "actually change ",
         "actually use ",
+        "each ",
+        "every ",
+        "it should ",
+        "they should ",
+        "make sure ",
     ]
     .iter()
     .any(|s| text.starts_with(s))
@@ -1440,4 +1475,46 @@ fn hesitation_breath_pause_keeps_continuation_attached_to_active_goal() {
         .in_utterance(2);
     assert!(unfinished_request(&active.text));
     assert!(route(&active, &cont).is_none());
+}
+
+#[test]
+fn ephemeral_filter_never_drops_which_this_goals_and_never_mind_replaces_once() {
+    use buadive_core::SteerEvent;
+    // Regression for S235/S123: "hi"/"hey" must never match inside "which", "this", or "they"!
+    let long_crop_goal = "Take screenshot crops of five comments and paste them in my untitled docs which you opened.";
+    assert!(!is_ephemeral_paused_goal(long_crop_goal));
+    assert!(!is_ephemeral_paused_goal("Click this button and highlight that thing"));
+    assert!(is_ephemeral_paused_goal("hi"));
+    assert!(is_ephemeral_paused_goal("Hey there"));
+
+    // Refinement constraint ("Each comment should be an individual crop.") keeps the active goal!
+    let active_crop = SteerEvent::voice_final(long_crop_goal, 16)
+        .in_session(10)
+        .in_utterance(1);
+    let refine = SteerEvent::voice_final("Each comment should be an individual crop.", 7)
+        .in_session(10)
+        .in_utterance(2);
+    assert!(route(&active_crop, &refine).is_none());
+
+    // Regression for S165-S178: live partials of ONE "Never mind..." utterance replace only once.
+    let prior = SteerEvent::voice_final("Move my T3 window", 4)
+        .in_session(11)
+        .in_utterance(1);
+    let p1 = SteerEvent::voice_partial("Never mind, open my", "Never mind, open my", 4)
+        .in_session(11)
+        .in_utterance(2);
+    let Some(Change::Replace(active_after_p1)) = route(&prior, &p1) else {
+        panic!("first 'Never mind, open my' partial should replace once");
+    };
+    let p2 = SteerEvent::voice_partial(
+        "Never mind, open my Creator Studio back again",
+        "Creator Studio back again",
+        8,
+    )
+    .in_session(11)
+    .in_utterance(2);
+    assert!(
+        route(&active_after_p1, &p2).is_none(),
+        "subsequent partial of same 'Never mind' utterance must refine in place, not replace again"
+    );
 }

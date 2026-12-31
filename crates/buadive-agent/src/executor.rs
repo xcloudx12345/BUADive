@@ -572,11 +572,10 @@ impl ToolExecutor {
                     return Err(anyhow!("switch_tab requires 'target' (or 'query')"));
                 }
                 let target_low = raw_target.to_ascii_lowercase();
-                if is_self_target_query(&target_low) {
-                    return Err(anyhow!(
-                        "Never switch to BUA Dive's own window; target the user's browser tab or app instead"
-                    ));
-                }
+                let is_generic_browser = matches!(
+                    target_low.as_str(),
+                    "browser" | "my browser" | "the browser" | "web browser"
+                );
                 let fallback_url = args
                     .get("fallback_url")
                     .or_else(|| args.get("url"))
@@ -590,10 +589,12 @@ impl ToolExecutor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                // 1. First check ALL open browser windows for an already-open matching tab!
-                if let Some((win, tab)) = self
-                    .try_activate_existing_tab(raw_target, fallback_url)
-                    .await
+                // 1. First check ALL open browser windows for an already-open matching tab
+                //    (unless targeting generic "browser", which should focus the active browser window!).
+                if !is_generic_browser
+                    && let Some((win, tab)) = self
+                        .try_activate_existing_tab(raw_target, fallback_url)
+                        .await
                 {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
@@ -603,11 +604,16 @@ impl ToolExecutor {
                     need_dom_refresh = true;
                     settle_ms = 65;
                 } else {
-                    // 2. Check open non-self desktop windows (e.g. Paint, Blender, File Explorer, T3 Code)
+                    // 2. Check open non-self desktop windows (e.g. Dia/Chrome for "browser",
+                    //    Paint, Blender, File Explorer, T3 Code — including projects named BUADive!).
                     let wins = self.uia.list_windows().await.unwrap_or_default();
-                    let matched_win = wins.iter().find(|w| {
-                        !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low)
-                    });
+                    let matched_win = if is_generic_browser {
+                        best_browser_window(wins.clone())
+                    } else {
+                        wins.iter()
+                            .find(|w| !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low))
+                            .cloned()
+                    };
                     if let Some(win) = matched_win {
                         manage_window_hwnd(win.hwnd, WindowAction::Focus)?;
                         self.memory
@@ -616,6 +622,10 @@ impl ToolExecutor {
                         output = format!("Focused already-open window \"{}\"", win.title);
                         need_dom_refresh = true;
                         settle_ms = 45;
+                    } else if is_self_target_query(&target_low) {
+                        return Err(anyhow!(
+                            "Never switch to BUA Dive's own window; target the user's browser tab or app instead"
+                        ));
                     } else if let Some(url) = fallback_url {
                         #[cfg(target_os = "linux")]
                         { opened_fallback = true; }
@@ -919,11 +929,6 @@ impl ToolExecutor {
                     action_str.to_ascii_lowercase().as_str(),
                     "minimize" | "close"
                 );
-                if is_self_target_query(&title_q) && !is_minimize_or_close {
-                    return Err(anyhow!(
-                        "Cannot focus/open BUA Dive's own window — focus the user's browser or target app instead"
-                    ));
-                }
                 let is_generic_browser = matches!(
                     title_q.as_str(),
                     "browser" | "my browser" | "the browser" | "web browser"
@@ -941,10 +946,18 @@ impl ToolExecutor {
                 } else if is_generic_browser {
                     best_browser_window(wins)
                 } else {
+                    // Always search real non-self windows first (e.g. T3 Code / VS Code / GitHub
+                    // tabs whose title contains "BUADive-Computer") before rejecting self queries!
                     wins.into_iter().find(|w| {
                         !buadive_uia::is_self_window(w) && window_matches_query(w, &title_q)
                     })
                 };
+
+                if target_opt.is_none() && is_self_target_query(&title_q) && !is_minimize_or_close {
+                    return Err(anyhow!(
+                        "Cannot focus/open BUA Dive's own window — focus the user's browser or target app instead"
+                    ));
+                }
 
                 if target_opt.is_none() && is_generic_browser && action_str.eq_ignore_ascii_case("focus") {
                     summary = "Opening default browser".into();
@@ -2082,6 +2095,7 @@ impl ToolExecutor {
                     .unwrap_or("")
                     .trim()
                     .to_ascii_lowercase();
+                let crop_bool = args.get("crop").and_then(|v| v.as_bool()).unwrap_or(false);
                 let target_window = args
                     .get("window")
                     .and_then(|v| v.as_str())
@@ -2092,24 +2106,20 @@ impl ToolExecutor {
                 let mut focused_snap: Option<UiSnapshot> = None;
                 if let Some(win_q) = target_window {
                     let q_low = win_q.to_ascii_lowercase();
-                    if !is_self_target_query(&q_low) {
-                        let mut switched = false;
-                        if let Ok(wins) = self.uia.list_windows().await {
-                            if let Some(w) = wins.into_iter().find(|w| {
-                                !buadive_uia::is_self_window(w)
-                                    && (w.title.to_ascii_lowercase().contains(&q_low)
-                                        || w.process_name.to_ascii_lowercase().contains(&q_low))
-                            }) {
-                                let _ = manage_window_hwnd(w.hwnd, WindowAction::Focus);
-                                switched = true;
-                            }
+                    let mut switched = false;
+                    if let Ok(wins) = self.uia.list_windows().await {
+                        if let Some(w) = wins.into_iter().find(|w| {
+                            !buadive_uia::is_self_window(w) && window_matches_query(w, &q_low)
+                        }) {
+                            let _ = manage_window_hwnd(w.hwnd, WindowAction::Focus);
+                            switched = true;
                         }
-                        if !switched {
-                            let _ = self.try_activate_existing_tab(win_q, None).await;
-                        }
-                        tokio::time::sleep(Duration::from_millis(160)).await;
-                        focused_snap = self.uia.snapshot_foreground(50).await.ok();
                     }
+                    if !switched && !is_self_target_query(&q_low) {
+                        let _ = self.try_activate_existing_tab(win_q, None).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    focused_snap = self.uia.snapshot_foreground(50).await.ok();
                 }
                 let active_snap = focused_snap.as_ref().or(last_snap);
                 if let Some(snap) = active_snap {
@@ -2130,7 +2140,7 @@ impl ToolExecutor {
                 }
                 let scope = if let Some(reg) = parse_region_scope(args, active_snap) {
                     reg
-                } else if matches!(crop_mode.as_str(), "canvas" | "content" | "viewport") {
+                } else if crop_bool || matches!(crop_mode.as_str(), "canvas" | "content" | "viewport") {
                     smart_content_crop_scope(active_snap).unwrap_or(ScreenshotScope::Window)
                 } else {
                     ScreenshotScope::Window
@@ -3592,11 +3602,17 @@ fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
         i64::from(w.rect.width()) * i64::from(w.rect.height())))
 }
 
-/// Matches a window query against a live `WindowInfo`, handling both plain titles/process names
-/// AND the `"Title (process)"` format printed in the compact DOM's `OPEN:` list
-/// (e.g. `"Untitled - Paint (mspaint)"`, `"Remote Desktop Connection (mstsc)"`).
+/// Matches a window query against a live `WindowInfo`, handling plain titles/process names,
+/// truncated `…` / `...` prefixes copied from compact DOM `WIN:`/`OPEN:` headers, AND nested
+/// `"Title… (T3 Code (Beta))"` process suffixes.
 fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
-    let q = query_low.trim();
+    fn strip_ellipsis(s: &str) -> &str {
+        s.trim()
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .trim()
+    }
+    let q = strip_ellipsis(query_low);
     if q.is_empty() {
         return false;
     }
@@ -3612,9 +3628,26 @@ fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
             return true;
         }
     }
-    if let Some(open) = q.rfind('(') {
-        if q.ends_with(')') {
-            let base = q[..open].trim();
+    // Parse a balanced trailing "(process)" group so nested parens like
+    // "BUADive-Computer / Build BUAD… (T3 Code (Beta))" extract paren="t3 code (beta)"!
+    if q.ends_with(')') {
+        let mut depth = 0usize;
+        let mut open_idx = None;
+        for (idx, ch) in q.char_indices().rev() {
+            match ch {
+                ')' => depth += 1,
+                '(' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        open_idx = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(open) = open_idx {
+            let base = strip_ellipsis(&q[..open]);
             let paren = q[open + 1..q.len() - 1].trim().trim_end_matches(".exe");
             let base_ok = !base.is_empty() && (title.contains(base) || proc.contains(base));
             let paren_ok = paren.is_empty() || proc.contains(paren) || proc_stem == paren;
@@ -4030,6 +4063,19 @@ fn smart_content_crop_scope(snap: Option<&UiSnapshot>) -> Option<ScreenshotScope
     None
 }
 
+fn parse_region_obj(obj: &serde_json::Map<String, Value>) -> Option<ScreenshotScope> {
+    let x = obj.get("x").or_else(|| obj.get("left")).and_then(|v| v.as_i64())? as i32;
+    let y = obj.get("y").or_else(|| obj.get("top")).and_then(|v| v.as_i64())? as i32;
+    let w = obj.get("width").or_else(|| obj.get("w")).and_then(|v| v.as_i64())? as i32;
+    let h = obj.get("height").or_else(|| obj.get("h")).and_then(|v| v.as_i64())? as i32;
+    (w > 4 && h > 4).then_some(ScreenshotScope::Region {
+        left: x,
+        top: y,
+        width: w,
+        height: h,
+    })
+}
+
 fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
     if let Some(arr) = args.get("region").and_then(|v| v.as_array()) {
         if arr.len() >= 4 {
@@ -4047,19 +4093,19 @@ fn parse_region_scope(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<Sc
             }
         }
     }
-    if let (Some(x), Some(y), Some(w), Some(h)) = (
-        args.get("x").and_then(|v| v.as_i64()),
-        args.get("y").and_then(|v| v.as_i64()),
-        args.get("width").or_else(|| args.get("w")).and_then(|v| v.as_i64()),
-        args.get("height").or_else(|| args.get("h")).and_then(|v| v.as_i64()),
-    ) {
-        if w > 4 && h > 4 {
-            return Some(ScreenshotScope::Region {
-                left: x as i32,
-                top: y as i32,
-                width: w as i32,
-                height: h as i32,
-            });
+    if let Some(obj) = args.get("region").and_then(|v| v.as_object()) {
+        if let Some(scope) = parse_region_obj(obj) {
+            return Some(scope);
+        }
+    }
+    if let Some(obj) = args.get("crop").and_then(|v| v.as_object()) {
+        if let Some(scope) = parse_region_obj(obj) {
+            return Some(scope);
+        }
+    }
+    if let Some(obj) = args.as_object() {
+        if let Some(scope) = parse_region_obj(obj) {
+            return Some(scope);
         }
     }
     let id = args.get("id").and_then(|v| v.as_str());
@@ -5665,4 +5711,44 @@ fn append_type_text_preserves_focused_caret_and_moves_to_end_when_refocusing() {
     assert!(!should_move_caret_to_end(true, false, Some("Existing draft")));
     assert!(!should_move_caret_to_end(false, false, Some("   ")));
     assert!(!should_move_caret_to_end(false, false, None));
+}
+
+#[test]
+fn window_matches_truncated_ellipsis_nested_parens_and_snippet_crop_object() {
+    let t3 = WindowInfo {
+        hwnd: 101,
+        title: "BUADive-Computer / Build BUADive-Computer: Pure-Rust Windows Computer-Use Agent".into(),
+        process_name: "T3 Code (Beta).exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_query(
+        &t3,
+        "buadive-computer / build buad… (t3 code (beta))"
+    ));
+    assert!(window_matches_query(
+        &t3,
+        "buadive-computer / build buadive-computer: pure-rust windows computer…"
+    ));
+
+    let dia = WindowInfo {
+        hwnd: 102,
+        title: "Main: Untitled document - Google Docs".into(),
+        process_name: "Dia.exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_query(&dia, "main: untitled document - goo… (dia)"));
+
+    let crop_args = serde_json::json!({
+        "window": "Main: Video comments - YouTube Studio",
+        "crop": { "x": 500, "y": -1500, "width": 700, "height": 800 }
+    });
+    assert!(matches!(
+        parse_region_scope(&crop_args, None),
+        Some(ScreenshotScope::Region {
+            left: 500,
+            top: -1500,
+            width: 700,
+            height: 800
+        })
+    ));
 }

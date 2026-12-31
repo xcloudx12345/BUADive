@@ -814,8 +814,23 @@ fn direct_folder_or_web_search(goal: &str, is_final: bool) -> Option<LocalLaunch
         }
     }
     if is_final {
-        let google_q = cmd
-            .strip_prefix("google ")
+        let bare_google_q = cmd.strip_prefix("google ").filter(|rest| {
+            // Never hijack Google product names ("Google Docs, which he opened", "Google Drive",
+            // "Google Sheets", "Google Chrome") as a literal `google.com/search?q=docs...`!
+            let first_word = rest
+                .trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            !matches!(
+                first_word,
+                "docs" | "doc" | "sheets" | "sheet" | "slides" | "slide" | "drive" | "calendar"
+                | "maps" | "mail" | "chrome" | "meet" | "photos" | "translate" | "keep"
+                | "classroom" | "cloud" | "forms" | "gemini" | "earth" | "finance" | "flights"
+                | "news" | "scholar" | "workspace" | "account"
+            )
+        });
+        let google_q = bare_google_q
             .or_else(|| cmd.strip_prefix("search google for "))
             .or_else(|| cmd.strip_prefix("search on google for "))
             .or_else(|| {
@@ -1494,6 +1509,14 @@ mod tests {
 
         let li = early_launch(&final_ev("But can you open LinkedIn"), None).unwrap();
         assert_eq!(li.args["url"], "https://www.linkedin.com/");
+
+        // Regression for S278: "Google Docs, which he opened." must switch to the open Google Docs
+        // tab (with trailing clause), NEVER hijack into `google.com/search?q=docs...`!
+        let gd = early_launch(&final_ev("Google Docs, which he opened."), None).unwrap();
+        assert_eq!(gd.tool, "switch_tab");
+        assert_eq!(gd.args["target"], "google docs");
+        assert!(gd.has_trailing_clause);
+        assert!(early_launch(&final_ev("Google Drive folder from earlier"), None).is_none());
 
         let g = early_launch(&final_ev("Search rust async on google"), None).unwrap();
         assert_eq!(g.args["url"], "https://www.google.com/search?q=rust+async");

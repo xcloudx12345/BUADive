@@ -260,6 +260,7 @@ pub struct OneJevClient {
     server: Arc<Mutex<Option<RunningOneJevServer>>>,
     http: reqwest::Client,
     foreground_busy: Arc<AtomicUsize>,
+    background_busy: Arc<AtomicUsize>,
 }
 
 impl Default for OneJevClient {
@@ -284,6 +285,7 @@ impl OneJevClient {
             server: Arc::new(Mutex::new(None)),
             http,
             foreground_busy: Arc::new(AtomicUsize::new(0)),
+            background_busy: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -294,9 +296,21 @@ impl OneJevClient {
         self.foreground_busy.load(Ordering::Acquire) > 0
     }
 
+    /// True while a background `[LIVE EYES]` call is actively occupying the single-slot
+    /// local `llama-server` — foreground `Local Reflex` checks this to bypass in 0 ms
+    /// instead of queuing behind a 3s vision read and timing out!
+    pub fn is_background_busy(&self) -> bool {
+        self.background_busy.load(Ordering::Acquire) > 0
+    }
+
     fn acquire_foreground(&self) -> ForegroundBusyGuard {
         self.foreground_busy.fetch_add(1, Ordering::AcqRel);
         ForegroundBusyGuard(Arc::clone(&self.foreground_busy))
+    }
+
+    fn acquire_background(&self) -> ForegroundBusyGuard {
+        self.background_busy.fetch_add(1, Ordering::AcqRel);
+        ForegroundBusyGuard(Arc::clone(&self.background_busy))
     }
 
     async fn ensure_running(&self) -> Result<(u16, bool, String)> {
@@ -662,6 +676,7 @@ impl OneJevClient {
         if self.is_foreground_busy() {
             return Err(anyhow!("background live eyes yielded to active foreground reflex"));
         }
+        let _bg = self.acquire_background();
         let (port, has_vision, media_marker) = self.ensure_running().await?;
         if !has_vision {
             return Err(anyhow!("Dive-Vision-0.8B mmproj not installed"));
@@ -1126,5 +1141,11 @@ mod tests {
             assert!(client.is_foreground_busy());
         }
         assert!(!client.is_foreground_busy());
+        assert!(!client.is_background_busy());
+        {
+            let _bg = client.acquire_background();
+            assert!(client.is_background_busy());
+        }
+        assert!(!client.is_background_busy());
     }
 }
