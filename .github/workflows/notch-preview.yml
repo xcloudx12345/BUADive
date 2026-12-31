@@ -2,7 +2,7 @@ name: Build Windows notch preview
 
 on:
   push:
-    branches: [feat/notch-text-and-smart-position]
+    branches: [feat/notch-text-and-smart-position, feat/glass-notch-youtube-vision]
   pull_request:
     branches: [main]
     paths:
@@ -27,6 +27,19 @@ jobs:
           persist-credentials: false
       - name: Test workspace
         run: cargo test --locked --workspace
+      - name: Render Windows previews
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          cargo run --locked -p buadive-app --bin buadive -- snap --tab notch --out notch.png
+          cargo run --locked -p buadive-app --bin buadive -- snap --tab models --out models.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UI-previews
+          if-no-files-found: warn
+          path: |
+            notch.png
+            models.png
       - name: Build Windows installer
         shell: pwsh
         run: ./scripts/package.ps1
