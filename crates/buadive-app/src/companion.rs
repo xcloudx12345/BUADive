@@ -872,11 +872,22 @@ impl CompanionState {
             || self.voice_ui.backend_label.contains("0.6.");
         let runtime_ready = dll_path.is_file()
             && vad_path.is_file()
-            && (model != SpeechModel::Cohere2Nano || dll_supports_cohere2);
+            && ((model != SpeechModel::Cohere2Nano && !model.vietnamese_enhanced()) || dll_supports_cohere2);
+        #[cfg(windows)]
+        let speech_dll = dll_path.to_owned();
         self.installing = Some(0);
         self.setup_error = None;
         deps.runtime.spawn(async move {
-            let result = if runtime_ready {
+            let result = if runtime_ready && model.vietnamese_enhanced() {
+                #[cfg(windows)]
+                { async {
+                    let dir = crate::install::models_folder()?;
+                    let path = crate::install::prepare_vietnamese(dir, speech_dll, model).await?;
+                    Ok::<_, anyhow::Error>((None, Some(path)))
+                }.await }
+                #[cfg(not(windows))]
+                { unreachable!() }
+            } else if runtime_ready {
                 let p = crate::install::download_model(model, |percent| {
                     handle.update(move |s, _| { s.installing = Some(percent); });
                 }).await;
@@ -1300,7 +1311,12 @@ impl CompanionState {
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
+            {
+                let mut config = deps.config.write();
+                // Dragging the notch updates its position outside this window.
+                self.cfg_snapshot.notch_position = config.notch_position;
+                *config = self.cfg_snapshot.clone();
+            }
             crate::notch::wake();
         }
         // Headless previews exercise real switches without a live profile.
@@ -2509,6 +2525,24 @@ mod tests {
         // Clicking Cohere switches right back to main.
         rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.languages()));
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enhanced_speech_buttons_select_each_model_and_switch_back() {
+        for model in [SpeechModel::CohereNanoVi, SpeechModel::QwenAsrVi] {
+            let mut state = CompanionState::preview_demo();
+            state.tab = ActiveTab::Models;
+            state.settings_page = 1;
+            let mut rt = preview_runtime(state, (1140., 1000.), 1.);
+            rt.frame(0.);
+            rt.click(&format!("speech-{}", model.languages()));
+            rt.frame(0.25);
+            assert_eq!(rt.state.speech_model, model);
+            assert!(rt.state.installing.is_none());
+            rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.languages()));
+            assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
+        }
     }
 
     #[test]

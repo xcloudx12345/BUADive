@@ -404,24 +404,36 @@ pub enum SpeechModel {
     Qwen3Asr,
     WhisperUrdu,
     ParakeetUltra,
+    #[cfg(windows)]
+    CohereNanoVi,
+    #[cfg(windows)]
+    QwenAsrVi,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 6 + 2 * cfg!(windows) as usize] = [
         Self::Cohere2Nano,
         Self::Moonshine,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::ParakeetUltra,
+        #[cfg(windows)]
+        Self::CohereNanoVi,
+        #[cfg(windows)]
+        Self::QwenAsrVi,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 5] = [
+    pub const PRIMARY: [Self; 5 + 2 * cfg!(windows) as usize] = [
         Self::Cohere2Nano,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::ParakeetUltra,
+        #[cfg(windows)]
+        Self::CohereNanoVi,
+        #[cfg(windows)]
+        Self::QwenAsrVi,
     ];
     /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
     pub const LEGACY: [Self; 1] = [Self::Moonshine];
@@ -432,6 +444,10 @@ impl SpeechModel {
 
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
+        #[cfg(windows)]
+        for model in [Self::CohereNanoVi, Self::QwenAsrVi] {
+            if name.eq_ignore_ascii_case(model.file_name()) { return model; }
+        }
         if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
             Self::WhisperUrdu
         } else if name.contains("cohere") {
@@ -451,6 +467,10 @@ impl SpeechModel {
 
     pub fn label(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "AGUSR Cohere Nano VI",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Qwen3-ASR Enhanced VI",
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
@@ -462,6 +482,10 @@ impl SpeechModel {
 
     pub fn language_summary(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "Vietnamese + English",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Vietnamese + English",
             Self::Cohere2Nano => "14 languages",
             Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
@@ -473,6 +497,10 @@ impl SpeechModel {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "Cohere 2 Nano · Việt Enhanced",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Qwen3-ASR 0.6B · Việt Enhanced",
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
             Self::Moonshine => "Moonshine Medium (English)",
             Self::GigaAm => "GigaAM v4 (Russian + English)",
@@ -484,6 +512,10 @@ impl SpeechModel {
 
     pub fn languages(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "AGUSR Cohere VI",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "hynt Qwen3 VI",
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
@@ -495,6 +527,10 @@ impl SpeechModel {
 
     pub fn quant_label(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "BF16",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "BF16",
             Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu => "Q5_K_M",
             Self::Moonshine | Self::GigaAm => "Q8_0",
@@ -503,6 +539,10 @@ impl SpeechModel {
 
     pub fn file_name(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::CohereNanoVi => "cohere-transcribe-2.0-nano-AGUSR-vi-en-BF16.gguf",
+            #[cfg(windows)]
+            Self::QwenAsrVi => "Qwen3-ASR-Enhanced-0.6B-vi-BF16.gguf",
             Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
@@ -512,11 +552,18 @@ impl SpeechModel {
         }
     }
 
+    pub fn vietnamese_enhanced(self) -> bool {
+        #[cfg(windows)]
+        { matches!(self, Self::CohereNanoVi | Self::QwenAsrVi) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     pub fn installed_path(self) -> Option<String> {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra => {
+            _ => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()
@@ -724,10 +771,16 @@ pub struct AppConfig {
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
+    /// Windows: saved center X and top Y in physical virtual-desktop pixels.
+    #[serde(default)]
+    pub notch_position: Option<(i32, i32)>,
+    /// Windows: move the notch clear of the agent's next desktop action.
+    #[serde(default = "default_true")]
+    pub notch_auto_avoid: bool,
     /// Resolve pointing questions against the window under the physical cursor.
     #[serde(default = "default_true")]
     pub pointer_context: bool,
-    /// Write replies on a blank part of the screen instead of in the notch (macOS)
+    /// Write replies on the pointer display, with automatic or requested placement.
     #[serde(default)]
     pub answers_on_screen: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
@@ -794,6 +847,8 @@ impl Default for AppConfig {
             floating_notch: false,
             bottom_notch: false,
             hide_notch: false,
+            notch_position: None,
+            notch_auto_avoid: true,
             pointer_context: true,
             answers_on_screen: false,
             close_to_tray: true,
@@ -848,7 +903,7 @@ impl AppConfig {
     }
 
     pub fn shows_answers_on_screen(&self) -> bool {
-        cfg!(unix) && self.answers_on_screen
+        self.answers_on_screen
     }
 
     /// Sends no request to check the model before a local command, and none for a sentence that is
@@ -1325,6 +1380,25 @@ mod tests {
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn vietnamese_models_are_opt_in_and_keep_separate_files() {
+        use SpeechModel as M;
+        assert_eq!(M::default(), M::Cohere2Nano);
+        assert_eq!(M::LEGACY, [M::Moonshine]);
+        for original in [M::Cohere2Nano, M::GigaAm, M::Qwen3Asr, M::WhisperUrdu, M::ParakeetUltra] {
+            assert!(M::PRIMARY.contains(&original));
+            assert!(!original.vietnamese_enhanced());
+        }
+        for enhanced in [M::CohereNanoVi, M::QwenAsrVi] {
+            assert!(M::PRIMARY.contains(&enhanced));
+            assert!(enhanced.vietnamese_enhanced());
+            assert!(M::ALL.into_iter().filter(|m| *m != enhanced).all(|m| {
+                !m.file_name().eq_ignore_ascii_case(enhanced.file_name())
+            }));
+        }
+    }
+
     #[test]
     fn speech_model_follows_the_configured_file() {
         for model in SpeechModel::ALL {
@@ -1395,4 +1469,19 @@ pub fn is_excluded_app(excluded: &[String], process_name: &str, window_title: &s
         }
     }
     false
+}
+
+#[test]
+fn movable_notch_preferences_migrate_and_preserve_negative_coordinates() {
+    let mut saved = serde_json::to_value(AppConfig::default()).unwrap();
+    saved.as_object_mut().unwrap().remove("notch_position");
+    saved.as_object_mut().unwrap().remove("notch_auto_avoid");
+    let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+    assert_eq!(cfg.notch_position, None);
+    assert!(cfg.notch_auto_avoid);
+    cfg.notch_position = Some((-960, -1060));
+    cfg.notch_auto_avoid = false;
+    let restored: AppConfig = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+    assert_eq!(restored.notch_position, Some((-960, -1060)));
+    assert!(!restored.notch_auto_avoid);
 }

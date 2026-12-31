@@ -209,6 +209,10 @@ Compress the session log into 4-6 crisp bullet points (<=120 words total, plain 
 - Active unfinished goal & current progress (if any)
 Preserve exact proper nouns, numbers, filenames, and URLs. Drop chatter and retries."#;
 
+#[cfg(windows)]
+pub const WINDOWS_REPLY_POSITION: &str = r#"
+- For a visible reply you may put "reply_at":[x,y] BEFORE "done", e.g. {"reply_at":[80,25],"done":"42"}. In a done step put reply_at inside args beside summary. Use integer percentages 0..100 of the pointer display (0,0 top left, 50,50 center, 100,100 bottom right). Follow the user's requested reply location first. Otherwise choose a clear spot near the relevant content when helpful, or omit reply_at for automatic placement. Never use clicks, typing or annotations just to place an answer."#;
+
 /// Added when replies are written over the user's screen, where every extra word covers something.
 pub const ON_SCREEN_ANSWERS: &str = r#"
 - QUIET: when you did what was asked and the user can see it on screen (opened or switched to an app, site, tab or file, clicked, typed, scrolled, played, paused, highlighted), put "quiet":true before the text: {"quiet":true,"done":"Opened GitHub"}, or in a batch {"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}}. The text is then kept in the history and not shown. Never use quiet for an answer or information the user asked for, for a result they cannot see (such as a file saved in the background or text copied), or when anything failed, is unconfirmed or differs from the request.

@@ -572,7 +572,7 @@ impl ScreenshotResult {
 #[cfg(target_os = "linux")]
 pub(crate) use platform::{DESKTOP, display_at};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn capture_without(
     _title: Option<&str>,
     (x, y, w, h): (i32, i32, i32, i32),

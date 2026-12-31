@@ -69,6 +69,14 @@ BUA Dive saves time by deciding which work Windows can do locally and which deci
 | “Wait until Uploading disappears” | [Semantic waits](crates/buadive-agent/src/executor.rs) check a specific element, value or phrase locally. The model can move on as soon as the condition is observed, without spending turns asking if the screen changed. |
 | “Draw a house with a red roof” | The [agent loop](crates/buadive-agent/src/harness.rs) batches drawing commands, skips redundant checks between strokes, then sends a 360p verification frame so the model can spot and repair mistakes. |
 
+### Type and move the Windows notch
+
+Click the idle notch, or the text area of an open notch, to type a command. Press **Enter** or click the **up arrow** to send it. The microphone button works independently, so voice and typed corrections can share the same run. **Ctrl+V** pastes text without sending it; **Ctrl+A** selects the draft. **Esc** clears a draft, then leaves text entry when it is empty. Clicking away keeps your draft.
+
+Drag the leading **dot grip** (or drag the collapsed notch) to place it anywhere on a display. The position is saved. Under **Settings → Controls**, use **Reset notch position** to return to the top/bottom placement, or switch **Move notch out of the way** off.
+
+With automatic avoidance on, the notch moves clear before coordinate or named-control actions, including drawing paths, even if cursor animation is disabled. It stays inside the monitor's usable area. If the action covers every available position, the notch temporarily hides until it can safely reappear. After the run it returns to your chosen position. It does not move while you are typing or dragging; a conflicting action is deferred with an error for the agent to retry.
+
 ### Three words at a time
 
 The [voice steerer](crates/buadive-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
@@ -155,6 +163,14 @@ Open **Settings → Voice → Speech model** and pick **GigaAM (RU+EN)**. BUA Di
 
 Pick **Qwen3 (ID+EN)** in the same place. BUA Dive downloads [Qwen3-ASR 0.6B](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf) (562 MiB, Apache-2.0) and checks its SHA-256 hash. It needs more CPU than the other models, so live text appears later on a slow PC. “Berhenti”, “Stop dulu”, “Hentikan” and “Batal” cancel the task without a model turn, and “Batalkan” drops the current task. Other Indonesian commands go to your provider in your original words.
 
+### Tiếng Việt trên Windows
+
+Vào **Settings → Voice → Speech recognition** và chọn **Cohere 2 Nano · Việt Enhanced** ([AGUSR](https://huggingface.co/agutuyen/AGUSR-cohere-transcribe-2-nano-vi-en)) hoặc **Qwen3-ASR 0.6B · Việt Enhanced** ([hynt](https://huggingface.co/hynt/Qwen3-ASR-Enhanced-0.6B)). Nhấn **Install**. Hai lựa chọn này ưu tiên tiếng Việt và lưu thành tệp GGUF riêng. Bạn có thể chọn lại model gốc bất cứ lúc nào để tự nhận diện ngôn ngữ.
+
+Lần đầu cài cần Internet, vài GB dung lượng trống và có thể mất vài phút. Ứng dụng tải uv, môi trường Python riêng, thư viện chuyển đổi và trọng số đã kiểm tra SHA-256. Bản Cohere dùng thêm tệp BF16 chính thức để giữ đúng bộ từ và tham số xử lý âm thanh. Máy chuyển đổi và nhận giọng nói cục bộ. Model chỉ được kích hoạt sau khi thư viện nhận dạng mở tệp thành công.
+
+Thử “Mở máy tính”, “Cuộn xuống”, “Dừng lại” hoặc “Trả lời ở góc dưới bên phải”. Dùng “Gõ …” để giữ nguyên nội dung đọc chính tả khi sửa tên ứng dụng tự động.
+
 ### Speak Romanian
 
 Pick **Romanian + 24 European** under **Speech recognition** in the voice settings. BUA Dive downloads [Parakeet Ultra](https://huggingface.co/handy-computer/parakeet-ultra-gguf) by Moondream (463 MiB, CC-BY-4.0) and checks its SHA-256 hash. It detects the language itself, so you can switch between Romanian and English. Stop, scrolling, tab control and opening common apps also work in Romanian without a model turn, with or without diacritics: “Oprește”, “Derulează în jos”, “Închide tabul”, “Deschide calculatorul”. “Anulează” drops the current task. Buttons such as “Trimite”, “Șterge” and “Plătește” ask for confirmation, and you can answer “Da” or “Nu”. The model sometimes writes short Romanian words in another alphabet (“Стоп” for “Stop”). If you speak only Romanian and English, turn on **Romanian speech (Română)** below the model list to get Romanian letters. The provider receives your original words.
@@ -196,6 +212,8 @@ See the [Linux setup and desktop compatibility guide](docs/linux.md) for runtime
 - To leave browser tabs clear, turn on **Settings → Controls → Show notch at bottom**. Turn it off to restore the previous top style.
 - To keep the notch off screen, turn on **Settings → Controls → Hide notch**. Shortcuts, the tray icon and **Esc** still work. Replies appear in the app's timeline.
 - On a Mac, turn on **Settings → Controls → Answers on screen** to have replies written on a blank part of the screen as they arrive, instead of in the notch. It also works with the notch hidden. Actions you can see, such as opening a site, are not announced. **Esc** hides a reply. It needs Screen Recording access to find a blank area.
+- On Windows, enable **Settings → Controls → Answers on screen** for click-through replies on the display with your pointer. Say or type “Reply in the top right”, “Trả lời ở góc dưới bên phải” or “Reply at 72%, 30%”. The first percentage runs left to right and the second runs top to bottom. A position applies to one answer. When you leave it open, the model can choose a location or let the app look for clear space. Automatic placement uses screen capture when available. **Esc** hides the reply. The full text stays in the timeline.
+- The compact Windows notch shows a blue waveform during speech, including while you type or a task is running. On Windows with voice feedback enabled, a violet waveform follows the audio played by the local reader.
 - On a Mac, **Settings → Permissions** shows whether BUA Dive has the access it needs. If access is on in System Settings but missing here, it may belong to an older build. Press **Reset**, reopen BUA Dive and allow access again.
 - To keep BUA Dive running when you close its window, turn on **Settings → Controls → Close to tray**. Both settings are off by default.
 - Control BUA Dive by voice or by typing: “stop listening”, “hide the notch”, “show the notch” and “open BUA Dive”. Natural variations and combinations work too, such as “could you stop listening and hide the notch”, and so does Indonesian: “berhenti mendengarkan”, “sembunyikan notch”, “tampilkan notch”. These run without a model turn, and a running task continues. If you pause after “stop”, that word cancels the task. Your provider handles other wordings. After “stop listening”, use the shortcut to talk again.

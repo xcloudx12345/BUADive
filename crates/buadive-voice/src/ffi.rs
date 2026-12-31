@@ -196,6 +196,14 @@ impl SttModelFamily {
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
     /// Cohere 2 detects its 14 languages when there is none, and Parakeet Ultra always detects its 25.
     /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
+    fn source_language(self, cohere_vietnamese: bool, enhanced: bool) -> Option<&'static CStr> {
+        if enhanced && matches!(self, Self::CohereTranscribe2 | Self::Qwen3Asr) {
+            Some(c"vi")
+        } else {
+            self.language(cohere_vietnamese)
+        }
+    }
+
     fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
         match self {
             Self::WhisperUrdu => Some(c"ur"),
@@ -256,6 +264,16 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Local STT");
+    #[cfg(windows)]
+    {
+        use buadive_core::SpeechModel;
+        let model = SpeechModel::from_path(&model_path.to_string_lossy());
+        match model {
+            SpeechModel::CohereNanoVi => return (SttModelFamily::CohereTranscribe2, model.label().into()),
+            SpeechModel::QwenAsrVi => return (SttModelFamily::Qwen3Asr, model.label().into()),
+            _ => {}
+        }
+    }
     let lower = stem.to_ascii_lowercase();
     if lower.contains("cohere") {
         let label = if lower.contains("nano") {
@@ -431,6 +449,7 @@ pub struct TranscribeEngine {
     session: *mut c_void,
     version: String,
     model_family: SttModelFamily,
+    vietnamese_enhanced: bool,
     cohere_vietnamese: bool,
     romanian_speech: bool,
     model_label: String,
@@ -581,6 +600,7 @@ impl TranscribeEngine {
                 session,
                 version,
                 model_family,
+                vietnamese_enhanced: buadive_core::SpeechModel::from_path(&model_path.to_string_lossy()).vietnamese_enhanced(),
                 cohere_vietnamese: false,
                 romanian_speech: false,
                 model_label,
@@ -616,7 +636,7 @@ impl TranscribeEngine {
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
     /// Indonesian or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
-        !matches!(self.model_family,
+        !self.vietnamese_enhanced && !matches!(self.model_family,
             SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
     }
 
@@ -639,7 +659,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
+            if let Some(language) = self.model_family.source_language(self.cohere_vietnamese, self.vietnamese_enhanced) {
                 run_params.language = language.as_ptr();
             }
             let rc = fn_run(
@@ -678,7 +698,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
+            if let Some(language) = self.model_family.source_language(self.cohere_vietnamese, self.vietnamese_enhanced) {
                 run_params.language = language.as_ptr();
             }
 
@@ -968,6 +988,22 @@ unsafe fn status_to_str(fn_status: FnStatusString, rc: c_int) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn enhanced_vietnamese_is_scoped_to_separate_model_files() {
+        use buadive_core::SpeechModel as M;
+        for (model, family, original) in [
+            (M::CohereNanoVi, SttModelFamily::CohereTranscribe2, M::Cohere2Nano),
+            (M::QwenAsrVi, SttModelFamily::Qwen3Asr, M::Qwen3Asr),
+        ] {
+            assert_ne!(model.file_name(), original.file_name());
+            assert_eq!(detect_model_family_and_label(Path::new(model.file_name())), (family, model.label().into()));
+            assert_eq!(family.source_language(false, model.vietnamese_enhanced()), Some(c"vi"));
+            assert_eq!(family.source_language(false, original.vietnamese_enhanced()), None);
+        }
+        assert_eq!(SttModelFamily::Qwen3Asr.source_language(true, false), None);
+    }
 
     #[test]
     fn model_family_comes_from_the_file_name() {

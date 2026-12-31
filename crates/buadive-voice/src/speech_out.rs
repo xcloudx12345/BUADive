@@ -1,6 +1,8 @@
 use buadive_core::VoiceFeedbackMode;
 use parking_lot::Mutex;
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -93,6 +95,8 @@ fn ambiguous_shush_needs_both_sibilants_and_a_vowel() {
 #[derive(Clone)]
 pub struct SpeechFeedbackGuard {
     state: Arc<Mutex<FeedbackState>>,
+    #[cfg(windows)]
+    playback_peak: Arc<AtomicU32>,
 }
 
 impl Default for SpeechFeedbackGuard {
@@ -104,6 +108,8 @@ impl Default for SpeechFeedbackGuard {
 impl SpeechFeedbackGuard {
     pub fn new(mode: VoiceFeedbackMode) -> Self {
         Self {
+            #[cfg(windows)]
+            playback_peak: Arc::default(),
             state: Arc::new(Mutex::new(FeedbackState {
                 mode,
                 speaking: false,
@@ -112,6 +118,20 @@ impl SpeechFeedbackGuard {
                 cancel_count: 0,
             })),
         }
+    }
+
+    // Positive float bit patterns preserve order. The audio thread never locks UI state.
+    #[cfg(windows)]
+    pub(crate) fn record_playback_level(&self, rms: f32) {
+        if rms.is_finite() {
+            let level = (rms * 5.).clamp(0., 1.).sqrt();
+            self.playback_peak.fetch_max(level.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn take_playback_level(&self) -> f32 {
+        f32::from_bits(self.playback_peak.swap(0, Ordering::Relaxed))
     }
 
     pub fn mode(&self) -> VoiceFeedbackMode {
@@ -142,6 +162,8 @@ impl SpeechFeedbackGuard {
             VoiceFeedbackMode::Brief => clean.chars().take(90).collect::<String>(),
             VoiceFeedbackMode::Conversational => clean.to_owned(),
         };
+        #[cfg(windows)]
+        self.playback_peak.store(0, Ordering::Relaxed);
         g.speaking = true;
         g.last_spoken_text = spoken.clone();
         // Hold a short 350ms post-playback echo tail so room reverb never self-triggers commands
@@ -208,6 +230,19 @@ impl SpeechFeedbackGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn playback_keeps_one_peak_per_ui_frame_and_resets_between_replies() {
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Conversational);
+        guard.record_playback_level(0.05);
+        guard.clone().record_playback_level(0.01);
+        assert!((guard.take_playback_level() - 0.5).abs() < 0.001);
+        assert_eq!(guard.take_playback_level(), 0.);
+        guard.record_playback_level(0.8);
+        guard.begin_utterance("New reply", 0).unwrap();
+        assert_eq!(guard.take_playback_level(), 0.);
+    }
 
     #[test]
     fn full_replies_are_preserved_and_echo_is_gated_past_playback() {

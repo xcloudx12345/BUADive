@@ -23,7 +23,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                     .color(text_primary()),
                             )
                             .child(
-                                text("Choose how much detail to show. Click the notch to switch views.")
+                                text("Choose how much detail to show. On Windows, click the text area to type; right-click to switch views.")
                                     .font(inter_style(11.5, 400.0).lh(15.0))
                                     .color(text_dim())
                                     .wrap(),
@@ -52,6 +52,11 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 "sw-bottom-notch",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.bottom_notch = !s.cfg_snapshot.bottom_notch;
+                    #[cfg(windows)]
+                    if let Some(deps) = &s.deps { deps.config.write().notch_position = None; }
+                    s.cfg_snapshot.notch_position = None;
+                    #[cfg(windows)]
+                    crate::notch::reset_position();
                     s.commit_config(true);
                     crate::notch::wake();
                 },
@@ -69,6 +74,29 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             )))
+            .children(cfg!(windows).then(|| toggle_row(
+                "Move notch out of the way",
+                "Move clear before agent clicks and drags. Drag the leading grip to place it yourself.",
+                s.cfg_snapshot.notch_auto_avoid,
+                "sw-notch-auto-avoid",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.notch_auto_avoid = !s.cfg_snapshot.notch_auto_avoid;
+                    s.commit_config(true);
+                    crate::notch::wake();
+                },
+                k,
+            )))
+            .children(cfg!(windows).then(|| {
+                Button::new("Reset notch position")
+                    .variant(ButtonVariant::GhostMuted)
+                    .on_press(|s: &mut CompanionState| {
+                        s.cfg_snapshot.notch_position = None;
+                        if let Some(deps) = &s.deps { deps.config.write().notch_position = None; }
+                        s.commit_config(true);
+                        #[cfg(windows)]
+                        crate::notch::reset_position();
+                    }).build(k).key("btn-reset-notch-position")
+            }))
             .child(toggle_row(
                 "Hide notch",
                 &format!("Keep the notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
@@ -80,9 +108,13 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
-            .children(cfg!(unix).then(|| toggle_row(
+            .child(toggle_row(
                 "Answers on screen",
-                "Show replies on the display with your pointer instead of in the notch. Replies follow the pointer between displays. Skip confirmations of visible actions. Esc hides the reply.",
+                if cfg!(windows) {
+                    "Ask for a corner or a position like “reply at 75%, 25%”. Otherwise the model or app picks a spot on the display with your pointer. Esc hides the reply."
+                } else {
+                    "Show replies on the display with your pointer instead of in the notch. Replies follow the pointer between displays. Skip confirmations of visible actions. Esc hides the reply."
+                },
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {
@@ -91,7 +123,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     crate::notch::wake();
                 },
                 k,
-            )))
+            ))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),

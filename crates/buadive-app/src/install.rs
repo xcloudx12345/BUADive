@@ -47,8 +47,10 @@ const RUNTIME: [PinnedFile; 3] = [
     ("silero_vad.onnx", "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx", 2204103, "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"),
 ];
 
-fn model_file(model: SpeechModel) -> PinnedFile {
-    match model {
+fn model_file(model: SpeechModel) -> Option<PinnedFile> {
+    Some(match model {
+        #[cfg(windows)]
+        SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => return None,
         SpeechModel::Cohere2Nano => (
             model.file_name(),
             "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/e964315c3683c5c767418452ccce0819f455ac11/cohere-transcribe-2.0-nano-Q4_K_M.gguf",
@@ -60,7 +62,7 @@ fn model_file(model: SpeechModel) -> PinnedFile {
         SpeechModel::WhisperUrdu => (model.file_name(), "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/4afdc7942ecf1997f359deae48a63506b062eac4/whisper-small-Q5_K_M.gguf", 193749056, "326cd00c3e7217c751667c7c1600eaf7e0de174e186ca2c16b4bf590251c3c3b"),
         SpeechModel::Qwen3Asr => (model.file_name(), "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf", 589560480, "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0"),
         SpeechModel::ParakeetUltra => (model.file_name(), "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf", 486280096, "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"),
-    }
+    })
 }
 
 /// Pinned immutable Hugging Face files for `Dive-Reflex-0.6B` (domain-imatrix GGUF Q4_K_M + GBNF, 378 MB).
@@ -535,7 +537,7 @@ pub async fn download_ultra_fast_packs(progress: impl FnMut(u8) + Send) -> Resul
 /// Download size in MiB, with or without the speech runtime.
 pub fn download_mb(model: SpeechModel, runtime_ready: bool) -> u64 {
     let runtime = if runtime_ready { 0 } else { RUNTIME.iter().map(|f| f.2).sum() };
-    (model_file(model).2 + runtime) >> 20
+    (model_file(model).map_or(0, |f| f.2) + runtime) >> 20
 }
 
 #[cfg(windows)]
@@ -560,6 +562,54 @@ pub fn configure(cfg: &mut VoiceConfig, dir: &Path, model: SpeechModel) {
     cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
 }
 
+/// These optional checkpoints ship as safetensors. Only activate a converted file
+/// after the same native runtime used for recognition has opened it successfully.
+#[cfg(windows)]
+pub async fn prepare_vietnamese(dir: PathBuf, dll: PathBuf, model: SpeechModel) -> Result<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let key = match model {
+        SpeechModel::CohereNanoVi => "cohere",
+        SpeechModel::QwenAsrVi => "qwen",
+        _ => anyhow::bail!("Expected a Vietnamese Enhanced model"),
+    };
+    const UV: PinnedFile = (
+        "uv-0.14.0.zip", "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-pc-windows-msvc.zip",
+        15809813, "4599e5fcab7f4eb1c1524c2ead0a95f825971b5d32015cdc22477193b4b7e27f",
+    );
+    let tools = models_folder()?.join("converter");
+    download_pinned_set(&tools, &[UV], |_| {}).await?;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        let work = dir.join(format!("convert-{}", buadive_core::Uuid::new_v4()));
+        std::fs::create_dir(&work)?;
+        let result = (|| -> Result<PathBuf> {
+            let uv = work.join("uv.exe");
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(tools.join(UV.0))?)?;
+            std::io::copy(&mut zip.by_name("uv.exe")?, &mut std::fs::File::create(&uv)?)?;
+            let script = work.join("prepare-vietnamese.py");
+            std::fs::write(&script, include_str!("../../../scripts/prepare-vietnamese.py"))?;
+            let stage = work.join(model.file_name());
+            let output = std::process::Command::new(uv)
+                .args(["run", "--no-config", "--python", "3.12", "--script"])
+                .arg(script).arg(key).arg(&stage).current_dir(&work)
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .output().context("Could not launch uv")?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let reason = stderr.lines().rev().find(|s| !s.trim().is_empty()).unwrap_or("conversion failed");
+                anyhow::bail!("{}: {}", model.label(), reason.chars().take(240).collect::<String>());
+            }
+            drop(buadive_voice::TranscribeEngine::load(&dll, &stage, 2, false)?);
+            let dest = dir.join(model.file_name());
+            ensure!(!dest.exists(), "Model already installed. Select it again.");
+            std::fs::rename(stage, &dest)?;
+            Ok(dest)
+        })();
+        let _ = std::fs::remove_dir_all(work);
+        result
+    }).await?
+}
+
 /// Fast one-click download of just the pinned speech model (6-way parallel ranged + SHA-256)
 /// when transcribe.cpp and Silero VAD are already available on this machine.
 pub async fn download_model(
@@ -567,7 +617,7 @@ pub async fn download_model(
     progress: impl FnMut(u8) + Send,
 ) -> Result<PathBuf> {
     let dir = models_folder()?;
-    let pinned = model_file(model);
+    let pinned = model_file(model).context("This model requires local conversion")?;
     let dest = dir.join(pinned.0);
     download_pinned_set(&dir, &[pinned], progress).await?;
     Ok(dest)
@@ -611,7 +661,7 @@ pub async fn download(
         !RUNTIME.is_empty(),
         "This CPU needs a locally built speech runtime"
     );
-    let files: Vec<PinnedFile> = RUNTIME.into_iter().chain([model_file(model)]).collect();
+    let files: Vec<PinnedFile> = RUNTIME.into_iter().chain(model_file(model)).collect();
     let total = files.iter().map(|f| f.2).sum::<u64>().max(1);
     let mut received = 0u64;
     for (name, url, size, hash) in files {
@@ -652,6 +702,10 @@ pub async fn download(
     for name in REQUIRED {
         ensure!(dir.join(name).is_file(), "Missing {name} in voice pack");
     }
+    #[cfg(windows)]
+    if model.vietnamese_enhanced() {
+        prepare_vietnamese(dir.to_owned(), dir.join(TRANSCRIBE_LIB), model).await?;
+    }
     progress(100);
     Ok(())
 }
@@ -689,9 +743,14 @@ fn verify_existing_pack() -> Result<()> {
 }
 
 #[test]
-fn every_speech_model_has_a_pinned_download() {
+fn every_direct_speech_download_is_pinned() {
     for model in SpeechModel::ALL {
-        let (name, url, size, hash) = model_file(model);
+        if model.vietnamese_enhanced() {
+            assert!(model_file(model).is_none());
+            assert_eq!(SpeechModel::from_path(model.file_name()), model);
+            continue;
+        }
+        let (name, url, size, hash) = model_file(model).unwrap();
         assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
         assert!(size > 100 << 20 && hash.len() == 64);
         assert_eq!(SpeechModel::from_path(name), model);

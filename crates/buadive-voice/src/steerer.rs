@@ -422,6 +422,12 @@ fn has_actionable_starter(words: &[String]) -> bool {
         })
         .filter(|clean| !clean.is_empty() && !is_filler_word(clean))
         .collect();
+    #[cfg(windows)]
+    if matches!(meaningful.join(" ").to_lowercase().as_str(),
+        "mở" | "gõ" | "nhập" | "viết" | "tìm" | "tìm kiếm" | "bấm" | "nhấn" | "cuộn" |
+        "hãy" | "làm ơn" | "giúp tôi" | "giúp mình" | "trả lời" | "mở ứng dụng") {
+        return false;
+    }
     if meaningful.is_empty() {
         return false;
     }
@@ -984,6 +990,21 @@ mod tests {
         // The model still gets the original words.
         assert!(matches!(s.on_partial("Нарисуй дом с красной ", false),
             SteerDecision::EmitPartial { full, .. } if full == "Нарисуй дом с"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vietnamese_commands_preserve_negation_and_wait_for_a_target() {
+        for (text, signal) in [
+            ("Hãy cuộn xuống nhé.", SteerSignal::DirectLocal),
+            ("Mo may tinh", SteerSignal::DirectLocal),
+            ("MỞ", SteerSignal::PrepareSession),
+            ("Tìm kiếm", SteerSignal::PrepareSession),
+            ("Đừng mở YouTube", SteerSignal::Speech),
+            ("Dừng nhạc", SteerSignal::Speech),
+            ("Hủy đơn hàng này", SteerSignal::Speech),
+            ("Dừng lại!", SteerSignal::Stop),
+        ] { assert_eq!(classify_speech_signal(text), signal, "{text}"); }
     }
 
     #[test]
