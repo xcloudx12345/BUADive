@@ -54,13 +54,17 @@ pub fn spawn(
 /// Returns whether the setting changed.
 fn set_notch(config: &mut AppConfig, command: AppCommand) -> bool {
     let hide = command == AppCommand::HideNotch;
-    std::mem::replace(&mut config.hide_notch, hide) != hide
+    let speech_only = std::mem::take(&mut config.speech_only_notch);
+    std::mem::replace(&mut config.hide_notch, hide) != hide || speech_only
 }
 
 #[test]
 fn notch_commands_change_the_setting_once() {
     let mut config = AppConfig::default();
     assert!(!set_notch(&mut config, AppCommand::ShowNotch), "already visible");
+    config.speech_only_notch = true;
+    assert!(set_notch(&mut config, AppCommand::ShowNotch));
+    assert!(!config.speech_only_notch);
     assert!(set_notch(&mut config, AppCommand::HideNotch) && config.hide_notch);
     assert!(!set_notch(&mut config, AppCommand::HideNotch), "nothing to save the second time");
     assert!(set_notch(&mut config, AppCommand::ShowNotch) && !config.hide_notch);

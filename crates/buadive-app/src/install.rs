@@ -120,6 +120,36 @@ fn model_file(model: SpeechModel) -> Option<PinnedFile> {
         SpeechModel::Moonshine => (model.file_name(), "https://huggingface.co/handy-computer/moonshine-streaming-medium-gguf/resolve/56302cde2ae162d1357a833d91775bcd06e91e1b/moonshine-streaming-medium-Q8_0.gguf", 295793568, "f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e"),
         SpeechModel::GigaAm => (model.file_name(), "https://huggingface.co/handy-computer/gigaam-v4-e2e-rnnt-gguf/resolve/442d9ac7b0e71f6db48ad8021600a51bf48509c8/gigaam-v4-e2e-rnnt-Q8_0.gguf", 255076352, "debd6179b9948beba5c60c0944285e577f732610dd50dee1233884e4b46e3e29"),
         SpeechModel::WhisperUrdu => (model.file_name(), "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/4afdc7942ecf1997f359deae48a63506b062eac4/whisper-small-Q5_K_M.gguf", 193749056, "326cd00c3e7217c751667c7c1600eaf7e0de174e186ca2c16b4bf590251c3c3b"),
+        SpeechModel::Cohere2Q6 => (
+            model.file_name(),
+            "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q6_K.gguf",
+            1838045568,
+            "917dce43b6fa76512bb33d1beb80b67e626e578b0fb7791639bf3de2ffb08f09",
+        ),
+        SpeechModel::Cohere2Q8 => (
+            model.file_name(),
+            "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q8_0.gguf",
+            2352361856,
+            "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
+        ),
+        SpeechModel::IndicFlexBengali => (
+            model.file_name(),
+            "https://huggingface.co/paribompally/indic-transcribe-flex-gguf/resolve/63c619e5b16cca525294143a679a5a74b3c8f5b9/indic-transcribe-flex-Q8_0.gguf",
+            1410453952,
+            "1084edcfe3abc21c413ae956580d761f844baf4d687d385c94b09a54fe57e2ab",
+        ),
+        SpeechModel::WhisperTurkish => (
+            model.file_name(),
+            "https://huggingface.co/ZannCudo/whisper-medium-gguf/resolve/434f24bd8df082dee0e43dd445f97c51af41b607/whisper-medium-Q8_0.gguf",
+            831538144,
+            "09e6a65e7de377aa5b10bae24608bc6f8ca2ed04b3993ef10d4a02bcd9a82adf",
+        ),
+        SpeechModel::WhisperBengali => (
+            model.file_name(),
+            "https://huggingface.co/omnixima/bengaliai-whisper-medium-gguf/resolve/a14de0c3232eafdbea1180b49aff0de7e63c1d0c/bengali-whisper-medium-Q5_K_M.gguf",
+            582392928,
+            "50da164da9e0e1f222ac575cc0b478aad2857dc947d2acb8926b05b11fa2d9db",
+        ),
         SpeechModel::Qwen3Asr => (model.file_name(), "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf", 589560480, "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0"),
         SpeechModel::ParakeetUltra => (model.file_name(), "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf", 486280096, "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"),
     })
@@ -197,10 +227,16 @@ pub fn onejev_download_mb() -> u64 {
 }
 
 /// Total missing download size in MiB for Ultra-Fast local models.
-/// Satisfied by either the unified `Dive-Vision-0.8B` pack (620 MiB) or both legacy packs.
+/// Satisfied by either the current `Dive-Vision-0.8B v2.5` pack (620 MiB) or both legacy
+/// Reflex + OneJev packs. Returns `vision_download_mb()` when an outdated `v1` Dive-Vision pack
+/// is installed so users are clearly prompted to upgrade to `v2.5`.
 pub fn ultra_fast_missing_mb() -> u64 {
-    if buadive_providers::discover_dive_vision().is_installed() {
+    let vision = buadive_providers::discover_dive_vision();
+    if vision.is_current() {
         return 0;
+    }
+    if vision.needs_update {
+        return vision_download_mb();
     }
     if buadive_providers::discover_local_reflex().model_path.is_some()
         && buadive_providers::discover_onejev().is_installed()
@@ -571,17 +607,72 @@ pub async fn download_onejev(progress: impl FnMut(DownloadProgress) + Send) -> R
     Ok(dir)
 }
 
-/// One-click SHA-256-verified installer for unified `Dive-Vision-0.8B` (GGUF Q4_K_M + mmproj + GBNF)
-/// into `%LOCALAPPDATA%\BUADive-Computer\vision-pack\`.
+async fn migrate_legacy_vision_pack_in(dir: &Path) -> Result<bool> {
+    let pairs = [
+        (buadive_providers::onejev::DIVE_VISION_LEGACY_MODEL_FILE, DIVE_VISION_FILES[0]),
+        (buadive_providers::onejev::DIVE_VISION_LEGACY_MMPROJ_FILE, DIVE_VISION_FILES[1]),
+    ];
+    let mut migrated = false;
+    for (legacy_name, (current_name, _url, expected_size, expected_hash)) in pairs {
+        let legacy = dir.join(legacy_name);
+        let target = dir.join(current_name);
+        if target.is_file() || !legacy.is_file() {
+            continue;
+        }
+        if verify_file_sha256(legacy.clone(), expected_size, expected_hash).await? {
+            atomic_replace(&legacy, &target).await?;
+            migrated = true;
+        }
+    }
+    Ok(migrated)
+}
+
+/// Promotes already-downloaded `Dive-Vision-0.8B v2.5` weights stored under the pre-versioned
+/// legacy filenames (`dive-vision-0.8b-Q4_K_M.gguf`) to the versioned `v2.5` filenames with
+/// zero re-download once SHA-256 verification succeeds. Leaves genuine `v1` files untouched so
+/// the UI prompts the user to upgrade.
+pub async fn migrate_legacy_vision_pack_if_current() -> Result<bool> {
+    static ONCE: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+    let migrated = ONCE
+        .get_or_try_init(|| async {
+            let Some(dir) = buadive_providers::vision_pack_dir() else {
+                return Ok::<bool, anyhow::Error>(false);
+            };
+            if !dir.is_dir() {
+                return Ok(false);
+            }
+            migrate_legacy_vision_pack_in(&dir).await
+        })
+        .await?;
+    Ok(*migrated)
+}
+
+/// One-click SHA-256-verified installer for unified `Dive-Vision-0.8B v2.5` (GGUF Q4_K_M + mmproj + GBNF)
+/// into `%LOCALAPPDATA%\BUADive-Computer\vision-pack\`. Migrates verified v2.5 legacy files in place
+/// and removes obsolete `v1` files after upgrading so disk space is reclaimed cleanly.
 pub async fn download_dive_vision(progress: impl FnMut(DownloadProgress) + Send) -> Result<PathBuf> {
     let dir = buadive_providers::vision_pack_dir()
         .context("Missing local application folder for vision-pack")?;
+    let _ = migrate_legacy_vision_pack_in(&dir).await;
     download_pinned_set(&dir, &DIVE_VISION_FILES, progress).await?;
+    buadive_providers::shared_onejev().shutdown().await;
+    for obsolete in [
+        buadive_providers::onejev::DIVE_VISION_LEGACY_MODEL_FILE,
+        buadive_providers::onejev::DIVE_VISION_LEGACY_MMPROJ_FILE,
+    ] {
+        let p = dir.join(obsolete);
+        if p.is_file() {
+            let _ = tokio::fs::remove_file(&p).await;
+        }
+    }
     Ok(dir)
 }
 
-/// Downloads the unified `Dive-Vision-0.8B` Ultra-Fast local pack (620 MiB) with SHA-256 verification.
+/// Downloads the unified `Dive-Vision-0.8B v2.5` Ultra-Fast local pack (620 MiB) with SHA-256 verification.
 pub async fn download_ultra_fast_packs(progress: impl FnMut(DownloadProgress) + Send) -> Result<()> {
+    if ultra_fast_missing_mb() == 0 {
+        return Ok(());
+    }
     download_dive_vision(progress).await?;
     Ok(())
 }
@@ -840,14 +931,37 @@ fn every_direct_speech_download_is_pinned() {
     assert_eq!(download_mb(SpeechModel::Moonshine, true), 282);
     assert_eq!(download_mb(SpeechModel::GigaAm, true), 243);
     assert_eq!(download_mb(SpeechModel::Qwen3Asr, true), 562);
+    assert_eq!(download_mb(SpeechModel::WhisperBengali, true), 555);
     assert_eq!(download_mb(SpeechModel::ParakeetUltra, true), 463);
     assert_eq!(onejev_download_mb(), 751);
     assert_eq!(reflex_download_mb(), 378);
     assert_eq!(vision_download_mb(), 620);
-    for (name, url, size, hash) in ONEJEV_FILES.into_iter().chain(REFLEX_FILES).chain(DIVE_VISION_FILES) {
+    for (name, url, size, hash) in ONEJEV_FILES.into_iter().chain(REFLEX_FILES) {
         assert!(url.starts_with("https://huggingface.co/") && url.ends_with(name) && !url.contains("/main/"));
         assert!(size > 0 && hash.len() == 64);
     }
+    for (name, url, size, hash) in DIVE_VISION_FILES {
+        assert!(url.starts_with("https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/") && !url.contains("/main/"));
+        assert!(name.contains(buadive_providers::DIVE_VISION_VERSION) || name.ends_with(".gbnf"));
+        assert!(size > 0 && hash.len() == 64);
+    }
+}
+
+#[tokio::test]
+async fn legacy_vision_migration_leaves_v1_files_untouched_for_upgrade_prompt() {
+    let dir = std::env::temp_dir().join(format!("buadive-vision-mig-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy_model = dir.join(buadive_providers::onejev::DIVE_VISION_LEGACY_MODEL_FILE);
+    let legacy_mmproj = dir.join(buadive_providers::onejev::DIVE_VISION_LEGACY_MMPROJ_FILE);
+    std::fs::write(&legacy_model, b"stale-v1-weights").unwrap();
+    std::fs::write(&legacy_mmproj, b"stale-v1-mmproj").unwrap();
+
+    // Non-v2.5 hashes must NOT be renamed, so the user gets prompted to upgrade!
+    assert!(!migrate_legacy_vision_pack_in(&dir).await.unwrap());
+    assert!(legacy_model.is_file());
+    assert!(!dir.join(buadive_providers::onejev::DIVE_VISION_MODEL_FILE).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

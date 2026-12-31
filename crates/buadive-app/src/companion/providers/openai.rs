@@ -13,6 +13,7 @@ pub(crate) const PRESETS: &[(&str, &str)] = &[
     ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
     ("Fireworks", "https://api.fireworks.ai/inference/v1"),
     ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("1Endpoint", "https://1endpoint.dev/api/v1"),
     ("DeepInfra", "https://api.deepinfra.com/v1/openai"),
     ("OpenCode Go", "https://opencode.ai/inference/go/openai/v1"),
     ("AI/ML API", "https://api.aimlapi.com/v1"),
@@ -37,8 +38,10 @@ fn url_edit_mut(s: &mut CompanionState) -> &mut TextEdit {
     &mut s.openai_url_edit
 }
 
-fn extras(s: &CompanionState, _: &Kit) -> El {
-    super::presets_row(&UI, s)
+fn extras(s: &CompanionState, k: &Kit) -> El {
+    col().w_full().gap(12.)
+        .child(super::presets_row(&UI, s))
+        .child(super::trace_engine::connect_row(s, k))
 }
 
 pub(super) const UI: ByokUi = ByokUi {

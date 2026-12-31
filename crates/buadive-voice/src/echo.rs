@@ -3,7 +3,9 @@ use crate::resampler::Resampler16k;
 use anyhow::{Context, Result};
 use block2::RcBlock;
 use coreaudio::audio_unit::audio_format::LinearPcmFlags;
-use coreaudio::audio_unit::macos_helpers::{get_default_device_id, get_device_id_from_name};
+use coreaudio::audio_unit::macos_helpers::{
+    get_audio_device_ids, get_audio_device_supports_scope, get_default_device_id, get_device_name,
+};
 use coreaudio::audio_unit::render_callback::{self, data};
 use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
 use coreaudio::sys;
@@ -81,11 +83,20 @@ impl Drop for Listening<'_> {
     }
 }
 
+/// A USB headset can appear as two devices with the same name. While voice processing is set up, the
+/// one for sound output also gets an input, so prefer the one that has no output.
+fn input_device_id(name: &str) -> Option<u32> {
+    let supports = |id, scope| get_audio_device_supports_scope(id, scope).unwrap_or(false);
+    get_audio_device_ids().ok()?.into_iter()
+        .filter(|&id| get_device_name(id).is_ok_and(|n| n == name) && supports(id, Scope::Input))
+        .min_by_key(|&id| supports(id, Scope::Output))
+}
+
 fn open(microphone: &str, mut on_audio: impl FnMut(&[f32]) + Send + 'static) -> Result<AudioUnit> {
     let mut unit = AudioUnit::new(IOType::VoiceProcessingIO).context("voice processing is unavailable")?;
     unit.uninitialize()?;
     unit.set_property(ENABLE_IO, Scope::Input, Element::Input, Some(&1u32))?;
-    let device = get_device_id_from_name(microphone).context("microphone not found")?;
+    let device = input_device_id(microphone).context("microphone not found")?;
     unit.set_property(CURRENT_DEVICE, Scope::Global, Element::Input, Some(&device))?;
     // Automatic gain turns faint leftovers of a video into words.
     unit.set_property(AUTOMATIC_GAIN, Scope::Global, Element::Output, Some(&0u32))?;
@@ -178,4 +189,14 @@ pub fn show_microphone_modes() {
     unsafe {
         let _: () = msg_send![class!(AVCaptureDevice), showSystemUserInterface: MICROPHONE_MODES];
     }
+}
+
+#[test]
+fn microphones_are_found_before_and_during_voice_processing() {
+    let names = crate::list_input_devices();
+    let find = || names.iter().map(|name| input_device_id(name).unwrap()).collect::<Vec<_>>();
+    let before = find();
+    assert!(before.iter().all(|&id| get_audio_device_supports_scope(id, Scope::Input).unwrap()));
+    let _unit = AudioUnit::new(IOType::VoiceProcessingIO);
+    assert_eq!(find(), before);
 }

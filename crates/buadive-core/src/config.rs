@@ -1,6 +1,8 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+mod credentials;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -184,7 +186,7 @@ fn default_lens_hotkey() -> String {
 pub struct HotkeyConfig {
     /// Default: "Alt+Shift+Space" (non-conflicting with Handy's Alt+Space & Ctrl+Shift+Space)
     pub toggle_notch: String,
-    /// On Windows, finish the utterance when the shortcut is released.
+    /// On Windows and macOS, finish the utterance when the shortcut is released.
     #[serde(default)]
     pub hold_to_talk: bool,
     /// Emergency stop key (always Escape during active execution)
@@ -236,6 +238,41 @@ pub enum VoiceFeedbackMode {
     Silent,
     Brief,
     Conversational,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum UiLanguage {
+    #[default]
+    #[serde(rename = "en")]
+    English,
+    #[serde(rename = "zh-CN")]
+    ChineseSimplified,
+}
+
+impl UiLanguage {
+    pub const ALL: [Self; 2] = [Self::English, Self::ChineseSimplified];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::ChineseSimplified => "zh-CN",
+        }
+    }
+
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::ChineseSimplified => "简体中文",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "en" | "en-us" | "en-gb" | "english" => Some(Self::English),
+            "zh" | "zh-cn" | "zh-hans" | "zh-sg" | "chinese" => Some(Self::ChineseSimplified),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -399,10 +436,15 @@ impl Default for VoiceConfig {
 pub enum SpeechModel {
     #[default]
     Cohere2Nano,
+    Cohere2Q6,
+    Cohere2Q8,
     Moonshine,
     GigaAm,
     Qwen3Asr,
     WhisperUrdu,
+    WhisperBengali,
+    WhisperTurkish,
+    IndicFlexBengali,
     ParakeetUltra,
     #[cfg(windows)]
     CohereNanoVi,
@@ -411,12 +453,17 @@ pub enum SpeechModel {
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 6 + 2 * cfg!(windows) as usize] = [
+    pub const ALL: [Self; 11 + 2 * cfg!(windows) as usize] = [
         Self::Cohere2Nano,
+        Self::Cohere2Q6,
+        Self::Cohere2Q8,
         Self::Moonshine,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
+        Self::WhisperBengali,
+        Self::WhisperTurkish,
+        Self::IndicFlexBengali,
         Self::ParakeetUltra,
         #[cfg(windows)]
         Self::CohereNanoVi,
@@ -424,11 +471,16 @@ impl SpeechModel {
         Self::QwenAsrVi,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 5 + 2 * cfg!(windows) as usize] = [
+    pub const PRIMARY: [Self; 10 + 2 * cfg!(windows) as usize] = [
         Self::Cohere2Nano,
+        Self::Cohere2Q6,
+        Self::Cohere2Q8,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
+        Self::WhisperBengali,
+        Self::WhisperTurkish,
+        Self::IndicFlexBengali,
         Self::ParakeetUltra,
         #[cfg(windows)]
         Self::CohereNanoVi,
@@ -450,6 +502,16 @@ impl SpeechModel {
         }
         if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
             Self::WhisperUrdu
+        } else if name.eq_ignore_ascii_case(Self::IndicFlexBengali.file_name()) {
+            Self::IndicFlexBengali
+        } else if name.eq_ignore_ascii_case(Self::WhisperTurkish.file_name()) {
+            Self::WhisperTurkish
+        } else if name.eq_ignore_ascii_case(Self::WhisperBengali.file_name()) {
+            Self::WhisperBengali
+        } else if name.eq_ignore_ascii_case(Self::Cohere2Q6.file_name()) {
+            Self::Cohere2Q6
+        } else if name.eq_ignore_ascii_case(Self::Cohere2Q8.file_name()) {
+            Self::Cohere2Q8
         } else if name.contains("cohere") {
             Self::Cohere2Nano
         } else if name.contains("gigaam") {
@@ -471,11 +533,15 @@ impl SpeechModel {
             Self::CohereNanoVi => "AGUSR Cohere Nano VI",
             #[cfg(windows)]
             Self::QwenAsrVi => "Qwen3-ASR Enhanced VI",
+            Self::Cohere2Q6 => "Cohere Transcribe 2 Q6",
+            Self::Cohere2Q8 => "Cohere Transcribe 2 Q8",
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano",
             Self::Moonshine => "Moonshine Medium",
             Self::GigaAm => "GigaAM v4",
             Self::Qwen3Asr => "Qwen3-ASR",
             Self::WhisperUrdu => "Whisper Small",
+            Self::IndicFlexBengali => "Indic-Transcribe-Flex",
+            Self::WhisperBengali | Self::WhisperTurkish => "Whisper Medium",
             Self::ParakeetUltra => "Parakeet Ultra",
         }
     }
@@ -486,11 +552,13 @@ impl SpeechModel {
             Self::CohereNanoVi => "Vietnamese + English",
             #[cfg(windows)]
             Self::QwenAsrVi => "Vietnamese + English",
-            Self::Cohere2Nano => "14 languages",
+            Self::Cohere2Nano | Self::Cohere2Q6 | Self::Cohere2Q8 => "14 languages",
             Self::Moonshine => "English",
             Self::GigaAm => "Russian + English",
             Self::Qwen3Asr => "Indonesian + English",
             Self::WhisperUrdu => "Urdu",
+            Self::WhisperBengali | Self::IndicFlexBengali => "Bengali",
+            Self::WhisperTurkish => "Turkish",
             Self::ParakeetUltra => "Romanian + 24 languages",
         }
     }
@@ -501,11 +569,16 @@ impl SpeechModel {
             Self::CohereNanoVi => "Cohere 2 Nano · Việt Enhanced",
             #[cfg(windows)]
             Self::QwenAsrVi => "Qwen3-ASR 0.6B · Việt Enhanced",
+            Self::Cohere2Q6 => "Cohere Transcribe 2 (Full Q6)",
+            Self::Cohere2Q8 => "Cohere Transcribe 2 (Full Q8)",
             Self::Cohere2Nano => "Cohere Transcribe 2 Nano (14 languages)",
             Self::Moonshine => "Moonshine Medium (English)",
             Self::GigaAm => "GigaAM v4 (Russian + English)",
             Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
+            Self::IndicFlexBengali => "Indic-Transcribe-Flex Q8 (Bengali)",
+            Self::WhisperBengali => "Whisper Medium (Bengali)",
+            Self::WhisperTurkish => "Whisper Medium (Türkçe)",
             Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
         }
     }
@@ -516,11 +589,16 @@ impl SpeechModel {
             Self::CohereNanoVi => "AGUSR Cohere VI",
             #[cfg(windows)]
             Self::QwenAsrVi => "hynt Qwen3 VI",
+            Self::Cohere2Q6 => "Cohere 2 Full Q6",
+            Self::Cohere2Q8 => "Cohere 2 Full Q8",
             Self::Cohere2Nano => "Cohere 2 (14 lang)",
             Self::Moonshine => "Moonshine (EN)",
             Self::GigaAm => "GigaAM (RU+EN)",
             Self::Qwen3Asr => "Qwen3 (ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
+            Self::IndicFlexBengali => "Bengali (Indic Q8)",
+            Self::WhisperBengali => "Bengali (BD)",
+            Self::WhisperTurkish => "Türkçe (TR)",
             Self::ParakeetUltra => "Parakeet (25 lang)",
         }
     }
@@ -532,8 +610,9 @@ impl SpeechModel {
             #[cfg(windows)]
             Self::QwenAsrVi => "BF16",
             Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
-            Self::WhisperUrdu => "Q5_K_M",
-            Self::Moonshine | Self::GigaAm => "Q8_0",
+            Self::WhisperUrdu | Self::WhisperBengali => "Q5_K_M",
+            Self::Cohere2Q6 => "Q6_K",
+            Self::Cohere2Q8 | Self::IndicFlexBengali | Self::WhisperTurkish | Self::Moonshine | Self::GigaAm => "Q8_0",
         }
     }
 
@@ -543,11 +622,16 @@ impl SpeechModel {
             Self::CohereNanoVi => "cohere-transcribe-2.0-nano-AGUSR-vi-en-BF16.gguf",
             #[cfg(windows)]
             Self::QwenAsrVi => "Qwen3-ASR-Enhanced-0.6B-vi-BF16.gguf",
+            Self::Cohere2Q6 => "cohere-transcribe-2.0-Q6_K.gguf",
+            Self::Cohere2Q8 => "cohere-transcribe-2.0-Q8_0.gguf",
             Self::Cohere2Nano => "cohere-transcribe-2.0-nano-Q4_K_M.gguf",
             Self::Moonshine => "moonshine-streaming-medium-Q8_0.gguf",
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
             Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
             Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
+            Self::IndicFlexBengali => "indic-transcribe-flex-Q8_0.gguf",
+            Self::WhisperTurkish => "whisper-medium-Q8_0.gguf",
+            Self::WhisperBengali => "bengali-whisper-medium-Q5_K_M.gguf",
             Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
         }
     }
@@ -657,17 +741,17 @@ fn find_handy_q8_nemotron() -> Option<String> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub openai_api_key: String,
     #[serde(default)]
     pub openai_base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub anthropic_api_key: String,
     #[serde(default)]
     pub anthropic_base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub gemini_api_key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub freebuff_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
@@ -762,6 +846,9 @@ pub struct AppConfig {
     /// Dynamic Notch presentation style (`compact` animated pill or `detailed` 4-row HUD)
     #[serde(default)]
     pub notch_mode: NotchMode,
+    /// Interface display language (`"en"` default, `"zh-CN"` for Simplified Chinese).
+    #[serde(default)]
+    pub ui_language: UiLanguage,
     /// Show a rounded panel with a gap below the top of the usable display.
     #[serde(default)]
     pub floating_notch: bool,
@@ -777,12 +864,19 @@ pub struct AppConfig {
     /// Windows: move the notch clear of the agent's next desktop action.
     #[serde(default = "default_true")]
     pub notch_auto_avoid: bool,
+    #[serde(default)]
+    pub speech_only_notch: bool,
+    /// Send partial drafts only with explicit opt-in.
+    #[serde(default)]
+    pub live_word_steer: bool,
     /// Resolve pointing questions against the window under the physical cursor.
     #[serde(default = "default_true")]
     pub pointer_context: bool,
     /// Write replies on the pointer display, with automatic or requested placement.
     #[serde(default)]
     pub answers_on_screen: bool,
+    #[serde(default)]
+    pub reply_bubbles: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -815,6 +909,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub jev_navigation: bool,
     pub byok: ByokConfig,
+    /// Never overwrite stored keys when the OS denied access during startup.
+    #[serde(skip)]
+    pub credentials_unavailable: bool,
 }
 
 impl Default for AppConfig {
@@ -844,13 +941,17 @@ impl Default for AppConfig {
             readiness_ttl_secs: default_readiness_ttl_secs(),
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
+            ui_language: UiLanguage::English,
             floating_notch: false,
             bottom_notch: false,
             hide_notch: false,
             notch_position: None,
             notch_auto_avoid: true,
+            speech_only_notch: false,
+            live_word_steer: false,
             pointer_context: true,
             answers_on_screen: false,
+            reply_bubbles: false,
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -865,6 +966,7 @@ impl Default for AppConfig {
             #[cfg(target_os = "linux")]
             jev_navigation: false,
             byok: ByokConfig::default(),
+            credentials_unavailable: false,
         }
     }
 }
@@ -986,7 +1088,7 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut cfg) = credentials::decode(&raw, &credentials::SystemStore) {
                 cfg.normalize_model_variant();
                 // Retire the original 24-round default for existing installations.
                 if cfg.max_steps == 24 { cfg.max_steps = 0; }
@@ -1096,27 +1198,7 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
-        }
-        let body = serde_json::to_string_pretty(self)?;
-        #[cfg(target_os = "linux")]
-        {
-            use std::{io::Write, os::unix::fs::OpenOptionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            file.write_all(body.as_bytes())?;
-        }
-        #[cfg(not(target_os = "linux"))]
-        std::fs::write(&path, body)
-            .with_context(|| format!("failed to write config {}", path.display()))?;
-        Ok(())
+        credentials::save(self, &Self::config_path(), &credentials::SystemStore)
     }
 
     pub fn model_display_name(&self) -> String {
@@ -1415,6 +1497,39 @@ mod tests {
         for p in ProviderKind::all() {
             assert_eq!(ProviderKind::from_id(p.id()), Some(p.clone()));
         }
+    }
+
+    #[test]
+    fn ui_language_defaults_to_english_and_roundtrips_zh_cn() {
+        assert_eq!(UiLanguage::default(), UiLanguage::English);
+        assert_eq!(AppConfig::default().ui_language, UiLanguage::English);
+        assert_eq!(serde_json::to_string(&UiLanguage::English).unwrap(), "\"en\"");
+        assert_eq!(
+            serde_json::to_string(&UiLanguage::ChineseSimplified).unwrap(),
+            "\"zh-CN\""
+        );
+        assert_eq!(UiLanguage::from_code("en"), Some(UiLanguage::English));
+        assert_eq!(
+            UiLanguage::from_code("zh-CN"),
+            Some(UiLanguage::ChineseSimplified)
+        );
+        assert_eq!(
+            UiLanguage::from_code("zh_Hans"),
+            Some(UiLanguage::ChineseSimplified)
+        );
+        assert_eq!(UiLanguage::from_code("xx"), None);
+
+        let mut old = serde_json::to_value(AppConfig::default()).unwrap();
+        assert_eq!(old["ui_language"], "en");
+        old.as_object_mut().unwrap().remove("ui_language");
+        let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(cfg.ui_language, UiLanguage::English);
+
+        cfg.ui_language = UiLanguage::ChineseSimplified;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(saved.contains("\"ui_language\":\"zh-CN\"") || saved.contains("\"ui_language\": \"zh-CN\""));
+        let reloaded: AppConfig = serde_json::from_str(&saved).unwrap();
+        assert_eq!(reloaded.ui_language, UiLanguage::ChineseSimplified);
     }
 
     #[test]

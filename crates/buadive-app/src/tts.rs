@@ -1,32 +1,62 @@
-//! Optional Windows speech. Only the final answer goes to the local process, through stdin.
+//! Optional local speech for replies and macOS action acknowledgments.
+#[cfg(windows)]
 use crate::install::piper;
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{Result, anyhow, ensure};
 use buadive_voice::{SpeechFeedbackGuard, VoiceEngine};
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, watch},
-};
+#[cfg(windows)]
+use std::path::Path;
+use std::{process::Stdio, time::Duration};
+#[cfg(windows)]
+use tokio::{io::AsyncReadExt, sync::mpsc};
+use tokio::{io::AsyncWriteExt, sync::watch};
+
+#[cfg(target_os = "macos")]
+mod action_voice;
+
+#[cfg(all(test, target_os = "macos"))]
+mod echo_probe;
 
 /// A single consumer owns the speaker. A new request supersedes the previous answer.
+#[derive(Clone)]
 pub struct Speaker {
     pending: watch::Sender<Option<String>>,
+    #[cfg(target_os = "macos")]
+    actions: watch::Sender<Option<String>>,
     guard: SpeechFeedbackGuard,
 }
 
 impl Speaker {
-    pub fn start(rt: &tokio::runtime::Runtime, voice: VoiceEngine) -> Self {
+    pub fn start(
+        rt: &tokio::runtime::Runtime,
+        voice: VoiceEngine,
+        #[cfg(target_os = "macos")] always_listening: bool,
+    ) -> Self {
         let (pending, mut requests) = watch::channel::<Option<String>>(None);
+        #[cfg(target_os = "macos")]
+        let (actions, mut action_requests) = watch::channel::<Option<String>>(None);
         let guard = voice.speech_guard().clone();
+        #[cfg(target_os = "macos")]
+        warm_action_voice(rt.handle(), &voice, always_listening);
         rt.spawn(async move {
-            while requests.changed().await.is_ok() {
-                let Some(text) = requests.borrow_and_update().clone() else {
+            loop {
+                #[cfg(target_os = "macos")]
+                let (selected, action) = tokio::select! {
+                    biased;
+                    result = action_requests.changed() => (result.map(|_| &mut action_requests), true),
+                    result = requests.changed() => (result.map(|_| &mut requests), false),
+                };
+                #[cfg(windows)]
+                let selected = requests.changed().await.map(|_| &mut requests);
+                let Ok(selected) = selected else { break };
+                let Some(text) = selected.borrow_and_update().clone() else {
                     continue;
                 };
                 let guard = voice.speech_guard();
+                #[cfg(windows)]
                 let Ok(dir) = piper::directory() else {
                     continue;
                 };
+                #[cfg(windows)]
                 if !piper::ready(&dir) {
                     continue;
                 }
@@ -34,36 +64,51 @@ impl Speaker {
                     continue;
                 };
                 // A new task may have replaced the reply during the disk checks.
-                if requests.has_changed().unwrap_or(true) {
+                if selected.has_changed().unwrap_or(true) {
                     guard.cancel_on_barge_in();
                     continue;
                 }
                 voice.monitor_feedback();
                 crate::notch::wake();
-                let (tx, rx) = mpsc::channel(6);
-                let active = guard.clone();
-                let device =
-                    tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
-                let result = tokio::select! {
-                    result = synthesize(&dir,&spoken,tx) => result,
-                    _ = interrupted(guard) => Ok(()),
-                };
-                if let Err(e) = result {
-                    tracing::warn!("Local speech synthesis failed: {e:#}");
+                #[cfg(target_os = "macos")]
+                {
+                    let cancel = interrupted(guard);
+                    let result = if action {
+                        action_voice::speak(&spoken, cancel).await
+                    } else {
+                        speak_on_mac(&spoken, cancel).await
+                    };
+                    if let Err(e) = result {
+                        tracing::warn!("Local speech playback failed: {e:#}");
+                    }
                 }
-                if let Ok(Err(e)) = device.await {
-                    tracing::warn!("Local speech playback failed: {e:#}");
-                }
+                #[cfg(windows)]
+                play_piper(&dir, &spoken, guard).await;
                 guard.finish_utterance();
                 crate::notch::wake();
             }
         });
-        Self { pending, guard }
+        Self {
+            pending,
+            #[cfg(target_os = "macos")]
+            actions,
+            guard,
+        }
     }
 
     pub fn stop(&self) {
         self.pending.send_replace(None);
+        #[cfg(target_os = "macos")]
+        self.actions.send_replace(None);
         self.guard.cancel_on_barge_in();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn announce(&self, action: &str) {
+        if self.guard.mode() != buadive_core::VoiceFeedbackMode::Silent {
+            tracing::trace!(target: "buadive_echo_probe", %action, "action queued for speech");
+            self.actions.send_replace(Some(action.to_owned()));
+        }
     }
 
     pub fn read(&self, answer: &str) {
@@ -74,12 +119,91 @@ impl Speaker {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn warm_action_voice(
+    rt: &tokio::runtime::Handle,
+    voice: &VoiceEngine,
+    always_listening: bool,
+) {
+    if voice.speech_guard().mode() == buadive_core::VoiceFeedbackMode::Silent {
+        return;
+    }
+    let voice = voice.clone();
+    rt.spawn(async move {
+        // Starting the microphone and playing silent warm-up audio can contend for CoreAudio.
+        // Wait for actual capture, not the flag set when capture has only been requested.
+        if always_listening {
+            let ready = async {
+                while !voice.ui_state().listening {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(120), ready).await.is_err() {
+                return;
+            }
+        }
+        if voice.speech_guard().mode() != buadive_core::VoiceFeedbackMode::Silent {
+            action_voice::warm();
+        }
+    });
+}
+
+#[cfg(windows)]
+async fn play_piper(dir: &Path, spoken: &str, guard: &SpeechFeedbackGuard) {
+    let (tx, rx) = mpsc::channel(6);
+    let active = guard.clone();
+    let device = tokio::task::spawn_blocking(move || buadive_voice::play_speech(rx, active));
+    let result = tokio::select! {
+        result = synthesize(dir, spoken, tx) => result,
+        _ = interrupted(guard) => Ok(()),
+    };
+    if let Err(e) = result {
+        tracing::warn!("Local speech synthesis failed: {e:#}");
+    }
+    if let Ok(Err(e)) = device.await {
+        tracing::warn!("Local speech playback failed: {e:#}");
+    }
+}
+
 async fn interrupted(guard: &SpeechFeedbackGuard) {
     while guard.is_speaking() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn speak_on_mac(text: &str, cancel: impl std::future::Future<Output = ()>) -> Result<()> {
+    let mut child = tokio::process::Command::new("/usr/bin/say")
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow!("Missing system voice input"))?;
+    // The system synthesizer interprets double brackets as embedded speech commands.
+    let text = text.replace("[[", "[ [");
+    tokio::select! {
+        result = async {
+            tracing::trace!(target: "buadive_echo_probe", "system voice starting");
+            input.write_all(text.as_bytes()).await?;
+            drop(input);
+            child.wait().await
+        } => {
+            ensure!(result?.success(), "System voice playback failed");
+            tracing::trace!(target: "buadive_echo_probe", "system voice finished");
+        }
+        _ = cancel => {
+            child.kill().await?;
+            tracing::trace!(target: "buadive_echo_probe", "system voice interrupted");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 /// Feed bounded lines for low time to first audio. Never split UTF-8 inside a code point.
 fn phrases(text: &str) -> String {
     let mut out = String::new();
@@ -106,6 +230,7 @@ fn phrases(text: &str) -> String {
     out
 }
 
+#[cfg(windows)]
 async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
     let mut child = tokio::process::Command::new(dir.join("piper/piper.exe"))
         .current_dir(dir)
@@ -167,6 +292,7 @@ async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Re
     Ok(())
 }
 
+#[cfg(windows)]
 #[test]
 fn long_replies_keep_all_words_and_bound_the_first_chunk() {
     let text = format!("{}{}", "A short sentence. ".repeat(42), "語".repeat(601));
@@ -179,6 +305,7 @@ fn long_replies_keep_all_words_and_bound_the_first_chunk() {
     );
 }
 
+#[cfg(windows)]
 #[tokio::test]
 #[ignore = "Downloads pinned Windows Piper voice into a test folder and synthesizes without playing audio"]
 async fn verify_local_voice() -> Result<()> {

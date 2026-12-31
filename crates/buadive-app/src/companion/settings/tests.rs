@@ -1,6 +1,7 @@
 use super::super::*;
 
 pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
+    let lang = s.lang();
     let busy = s.test_running;
     let header = row()
         .w_full()
@@ -10,18 +11,18 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
             col()
                 .gap(2.0)
                 .child(
-                    text("Tests")
-                        .font(inter_style(17.0, 600.0).lh(22.0))
+                    text(tr(lang, "Tests"))
+                        .font(ui_style(lang, 17.0, 600.0).lh(22.0))
                         .color(text_primary()),
                 )
                 .child(
-                    text("Sandbox tests use a temporary window. Live tests control your desktop.")
-                        .font(inter_style(12.5, 400.0).lh(17.0))
+                    text(tr(lang, "Sandbox tests use a temporary window. Live tests control your desktop."))
+                        .font(ui_style(lang, 12.5, 400.0).lh(17.0))
                         .color(text_muted()),
                 ),
         )
         .child(
-            Button::new("Clear results")
+            Button::new(tr(lang, "Clear results"))
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut CompanionState| s.test_results.clear())
@@ -34,7 +35,7 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         .flex_wrap()
         .gap(8.0)
         .child(
-            Button::new("Sandbox controls")
+            Button::new(tr(lang, "Sandbox controls"))
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -43,7 +44,7 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .key("btn-t1"),
         )
         .child(
-            Button::new("Sandbox agent")
+            Button::new(tr(lang, "Sandbox agent"))
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -58,7 +59,7 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .key("btn-t2"),
         )
         .child(
-            Button::new("Live calculator")
+            Button::new(tr(lang, "Live calculator"))
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -73,7 +74,7 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .key("btn-t3"),
         )
         .child(
-            Button::new("Live YouTube")
+            Button::new(tr(lang, "Live YouTube"))
                 .disabled(busy)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
@@ -96,14 +97,14 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
             el().grow(1.0).shrink().min_w(0.0).child(
                 TextInput::new(&s.custom_test_edit)
                     .width(None)
-                    .placeholder("Enter a desktop task")
+                    .placeholder(tr(lang, "Enter a desktop task"))
                     .on_edit(|s: &mut CompanionState| &mut s.custom_test_edit)
-                    .label("Custom benchmark prompt")
+                    .label(tr(lang, "Custom benchmark prompt"))
                     .build(k),
             ),
         )
         .child(
-            Button::new("Run on desktop")
+            Button::new(tr(lang, "Run on desktop"))
                 .disabled(busy)
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
@@ -120,8 +121,8 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
     let mut results_col = col().w_full().gap(8.0);
     if s.test_results.is_empty() {
         results_col = results_col.child(
-            text("Your results will appear here.")
-                .font(inter_style(12.5, 400.0).lh(17.0))
+            text(tr(lang, "Your results will appear here."))
+                .font(ui_style(lang, 12.5, 400.0).lh(17.0))
                 .color(text_dim())
                 .py(10.0),
         );
@@ -132,24 +133,24 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(pill_badge(if r.passed { "Passed" } else { "Failed" }, accent))
+                .child(pill_badge(tr(lang, if r.passed { "Passed" } else { "Failed" }), accent))
                 .child(
                     text(r.name.clone())
-                        .font(inter_style(13.0, 600.0).lh(17.0))
+                        .font(ui_style(lang, 13.0, 600.0).lh(17.0))
                         .color(text_primary())
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
                 )
                 .child(
-                    text(format!("{:?} · {} steps · {} ms", r.mode, r.steps, r.duration_ms))
-                        .font(inter_style(11.0, 400.0).lh(14.0))
+                    text(i18n::test_result_meta(lang, r.mode, r.steps, r.duration_ms))
+                        .font(ui_style(lang, 11.0, 400.0).lh(14.0))
                         .color(text_muted()),
                 );
             if let Some(ref rid) = r.run_id {
                 let rid = rid.clone();
                 row_top = row_top.child(
-                    Button::new("Inspect trace")
+                    Button::new(tr(lang, "Inspect trace"))
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut CompanionState| {
@@ -174,7 +175,7 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
                     .child(row_top)
                     .child(
                         text(r.details.clone())
-                            .font(inter_style(11.5, 400.0).lh(16.0))
+                            .font(ui_style(lang, 11.5, 400.0).lh(16.0))
                             .color(text_muted())
                             .wrap(),
                     ),
@@ -192,6 +193,6 @@ pub(crate) fn build_tests_pane(s: &CompanionState, k: &Kit) -> El {
         .gap(16.0)
         .scroll(ScrollSpec::default())
         .child(header)
-        .child(section_card("Choose a test", col().w_full().gap(10.0).child(suite_row).child(custom_bar)))
-        .child(section_card("Results", results_col))
+        .child(section_card(tr(lang, "Choose a test"), col().w_full().gap(10.0).child(suite_row).child(custom_bar)))
+        .child(section_card(tr(lang, "Results"), results_col))
 }

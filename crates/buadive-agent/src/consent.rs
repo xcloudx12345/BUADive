@@ -117,7 +117,8 @@ fn is_executable_path(raw: &str) -> bool {
     .any(|ext| low.ends_with(ext))
 }
 
-fn is_shell_or_script_app(app: &str) -> bool {
+/// Takes an app name or a launch target.
+pub(crate) fn is_shell_or_script_app(app: &str) -> bool {
     let stem = app
         .trim()
         .trim_matches('"')
@@ -125,12 +126,12 @@ fn is_shell_or_script_app(app: &str) -> bool {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
+    let stem = [".exe", ".lnk", ".app"].iter().find_map(|ext| stem.strip_suffix(ext)).unwrap_or(&stem);
     matches!(
         stem,
-        "cmd" | "powershell" | "pwsh" | "wscript" | "cscript" | "mshta" | "regedit"
+        "cmd" | "pwsh" | "wscript" | "cscript" | "mshta" | "regedit" | "wt"
             | "bash" | "sh" | "zsh" | "fish" | "wsl" | "rundll32" | "certutil"
-    )
+    ) || ["powershell", "terminal", "command prompt"].iter().any(|name| stem.contains(name))
 }
 
 fn is_sensitive_path(raw: &str) -> bool {
@@ -307,7 +308,8 @@ mod tests {
     fn a_click_is_judged_by_the_control_it_hits() {
         for name in ["Send", "Delete…", "Buy now", "Wyślij", "USUŃ", "Kup teraz", "Zamawiam i płacę",
             "Trimite", "ȘTERGE", "Sterge", "Plătește acum", "Cumpără",
-            "Envoyer", "Payer 5 000 FCFA", "Supprimer définitivement", "Passer la commande", "Confirmer l’achat"] {
+            "Envoyer", "Payer 5 000 FCFA", "Supprimer définitivement", "Passer la commande", "Confirmer l’achat",
+            "Zahlungspflichtig bestellen"] {
             let s = snap("Shop", vec![node("e1", "btn", "Cancel", 0), node("e2", "btn", name, 100)]);
             for args in [json!({"id": "e2"}), json!({"x": 140, "y": 20}), json!({"id": "e2", "name": "OK"})] {
                 assert_eq!(ask("click", args.clone(), &s).as_deref(), Some(name), "{args}");
@@ -428,6 +430,7 @@ mod tests {
             ("list_windows", json!({})),
             ("open_url", json!({"url": "https://github.com/AliSharjeell/BUADive"})),
             ("open_app", json!({"app": "calc"})),
+            ("open_app", json!({"app": "chrome", "args": "https://example.com"})),
             ("open_path", json!({"path": "Downloads"})),
             ("read_file", json!({"path": "Documents/notes.txt"})),
         ] {
@@ -441,6 +444,10 @@ mod tests {
             ("open_path", json!({"path": "Desktop/run.bat"})),
             ("open_app", json!({"app": "powershell.exe", "args": "-c whoami"})),
             ("open_app", json!({"app": "cmd"})),
+            ("open_app", json!({"app": "Terminal", "args": "cmd /c whoami"})),
+            ("open_app", json!({"app": "wt"})),
+            ("open_app", json!({"app": "Command Prompt"})),
+            ("open_app", json!({"app": "Windows PowerShell"})),
             ("read_file", json!({"path": r"C:\Users\alice\AppData\Roaming\BUADive-Computer\config.json"})),
             ("read_file", json!({"path": "~/.ssh/id_ed25519"})),
             ("read_file", json!({"path": "/etc/passwd"})),

@@ -402,7 +402,9 @@ def evaluate_all_modes(
 
     by_mode: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in val_rows:
-        if len(by_mode[r["mode"]]) < max_per_mode:
+        if r["mode"] == "stream_ril" and r.get("category", "").startswith("signal_"):
+            by_mode["temporal_signals"].append(r)
+        elif len(by_mode[r["mode"]]) < max_per_mode:
             by_mode[r["mode"]].append(r)
 
     report: dict[str, Any] = {}
@@ -413,6 +415,11 @@ def evaluate_all_modes(
         syntax_ok_cnt = 0
         l2_sum = 0.0
         l2_cnt = 0
+
+        if mode == "temporal_signals":
+            from collections import Counter
+            from temporal_pairs import score_signal
+            counts = Counter()
 
         for r in rows:
             msgs = build_chat_messages(r)
@@ -456,6 +463,8 @@ def evaluate_all_modes(
                     l2_sum += l2
                     l2_cnt += 1
                 else:
+                    if mode == "temporal_signals":
+                        counts.update(score_signal(pred_ril, r["target"]))
                     sok = parse_ril(pred_ril, allow_missing_open=False) is not None
                     syntax_ok_cnt += int(sok)
                     exact_or_hit += int(pred_ril.strip().lower() == r["target"].strip().lower())
@@ -468,6 +477,10 @@ def evaluate_all_modes(
         if l2_cnt > 0:
             entry["strict_bbox"] = round(strict_hit / max(1, n), 4)
             entry["mean_l2"] = round(l2_sum / l2_cnt, 4)
+        if mode == "temporal_signals":
+            entry["exact_match"] = entry["acc"]
+            entry["acc"] = round((counts["hit"] + counts["correct_hold"]) / n, 4)
+            entry["outcomes"] = dict(counts)
         report[mode] = entry
 
     # End-to-End 2-Stage Foveated Grounding on held-out real high-res screenshots

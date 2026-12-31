@@ -21,6 +21,29 @@ struct ByokSession {
     turns: Vec<(String, String)>,
 }
 
+/// Accept a gateway root or a pasted chat endpoint consistently across probes and turns.
+pub(crate) fn openai_base(raw: &str) -> &str {
+    if raw.trim().is_empty() {
+        return "https://api.openai.com/v1";
+    }
+    let base = raw.trim().trim_end_matches('/');
+    let base = base.strip_suffix("/chat/completions").unwrap_or(base);
+    match base {
+        "https://1endpoint.dev" | "https://1endpoint.dev/v1" => "https://1endpoint.dev/api/v1",
+        _ => base,
+    }
+}
+
+#[test]
+fn normalize_custom_chat_endpoints() {
+    assert_eq!(openai_base("  "), "https://api.openai.com/v1");
+    assert_eq!(openai_base("/chat/completions"), "");
+    for raw in ["https://1endpoint.dev/", "https://1endpoint.dev/v1", " https://1endpoint.dev/api/v1/chat/completions/ "] {
+        assert_eq!(openai_base(raw), "https://1endpoint.dev/api/v1");
+    }
+    assert_eq!(openai_base("https://example.com/proxy/v1/"), "https://example.com/proxy/v1");
+}
+
 /// OpenCode's gateway (zen/go) routes by a stable per-conversation session header.
 pub(crate) fn is_opencode_gateway(base: &str) -> bool {
     reqwest::Url::parse(base)
@@ -261,11 +284,7 @@ impl WarmByokClient {
         if key.is_empty() {
             return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
         }
-        let base = if byok.openai_base_url.trim().is_empty() {
-            "https://api.openai.com/v1"
-        } else {
-            byok.openai_base_url.trim_end_matches('/')
-        };
+        let base = crate::byok::openai_base(&byok.openai_base_url);
 
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() * 2 + 2);
         if !req.system_prompt.is_empty() {

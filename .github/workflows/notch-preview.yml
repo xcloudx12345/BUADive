@@ -1,12 +1,10 @@
-name: Build Windows notch preview
+name: Build Windows installer
 
 on:
   push:
-    branches: [feat/notch-text-and-smart-position, feat/glass-notch-youtube-vision]
+    branches: [main, integrate/windows-main]
   pull_request:
     branches: [main]
-    paths:
-      - '.github/workflows/notch-preview.yml'
   workflow_dispatch:
 
 permissions:

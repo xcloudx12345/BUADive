@@ -48,26 +48,27 @@ impl KeyForm {
 }
 
 pub(super) fn panel(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let lang = s.lang();
     let form = &s.jev_key;
     let saved = s.deps.is_some() && jev::has_saved_key();
     let configured = s.deps.is_some() && jev::is_configured();
-    let status = match (saved, configured) {
+    let status = tr(lang, match (saved, configured) {
         (true, true) => "Using the saved key. Removing it restores TYPESAFE_API_KEY if set.",
         (true, false) => "The saved key is unavailable. Replace or remove it to continue.",
         (false, true) => "Using TYPESAFE_API_KEY. A saved key takes priority.",
         (false, false) => {
             "Jev is unavailable until you save an API key here or set TYPESAFE_API_KEY."
         }
-    };
+    });
     let editor = TextInput::new(&form.edit)
         .secure()
-        .label("TypeSafe Jev API key")
+        .label(tr(lang, "TypeSafe Jev API key"))
         .width(None)
-        .placeholder(if saved {
+        .placeholder(tr(lang, if saved {
             "Paste a replacement key"
         } else {
             "Type or paste an API key"
-        })
+        }))
         .on_edit(|s: &mut CompanionState| &mut s.jev_key.edit)
         .on_change(|s: &mut CompanionState, _| {
             s.jev_key.notice = None;
@@ -86,7 +87,7 @@ pub(super) fn panel(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let mut buttons = row().gap(6.).items_center().flex_wrap();
     if form.confirming {
         buttons = buttons.child(
-            Button::new("Cancel")
+            Button::new(tr(lang, "Cancel"))
                 .variant(ButtonVariant::GhostMuted)
                 .on_press(|s: &mut CompanionState| {
                     s.jev_key.confirming = false;
@@ -97,7 +98,7 @@ pub(super) fn panel(s: &CompanionState, k: &Kit, stack: bool) -> El {
         );
     } else {
         buttons = buttons.child(
-            Button::new(if saved { "Replace key" } else { "Save key" })
+            Button::new(tr(lang, if saved { "Replace key" } else { "Save key" }))
                 .variant(ButtonVariant::Contrast)
                 .disabled(form.edit.text.trim().is_empty())
                 .on_press(|s: &mut CompanionState| s.jev_key.save())
@@ -107,11 +108,11 @@ pub(super) fn panel(s: &CompanionState, k: &Kit, stack: bool) -> El {
     }
     if saved {
         buttons = buttons.child(
-            Button::new(if form.confirming {
+            Button::new(tr(lang, if form.confirming {
                 "Confirm removal"
             } else {
                 "Remove key"
-            })
+            }))
             .variant(ButtonVariant::Neutral)
             .on_press(|s: &mut CompanionState| s.jev_key.remove())
             .build(k)
@@ -134,11 +135,11 @@ pub(super) fn panel(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .child(field_label(status).w_full().wrap())
         .child(entry);
     if let Some(notice) = form.notice {
-        body = body.child(field_label(notice).w_full().wrap().color(text_primary()));
+        body = body.child(field_label(tr(lang, notice)).w_full().wrap().color(text_primary()));
     }
     section_card("TypeSafe Jev", body.child(toggle_row(
-        "Faster desktop navigation",
-        "If local matching fails, send only short navigation commands to TypeSafe Jev. Jev receives no screenshots. API charges may apply.",
+        tr(lang, "Faster desktop navigation"),
+        tr(lang, "If local matching fails, send only short navigation commands to TypeSafe Jev. Jev receives no screenshots. API charges may apply."),
         s.cfg_snapshot.jev_navigation,
         "sw-jev-navigation",
         |s: &mut CompanionState| {

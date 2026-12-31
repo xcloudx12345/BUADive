@@ -592,6 +592,21 @@ pub fn read_opencode_preferred_models_from(home: &Path) -> Vec<String> {
             if let Some(m) = v.get("model").and_then(|m| m.as_str()) {
                 push_unique(m.to_string());
             }
+            // Local OpenAI-compatible backends often have no auth or recent-model entry.
+            if let Some(providers) = v.get("provider").and_then(Value::as_object) {
+                for (provider, entry) in providers {
+                    if v["disabled_providers"].as_array().is_some_and(|ids| ids.iter().any(|id| id == provider.as_str()))
+                        || v["enabled_providers"].as_array().is_some_and(|ids| !ids.iter().any(|id| id == provider.as_str()))
+                    {
+                        continue;
+                    }
+                    if let Some(models) = entry.get("models").and_then(Value::as_object) {
+                        for model in models.keys() {
+                            push_unique(format!("{provider}/{model}"));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1046,6 +1061,17 @@ mod tests {
         assert_eq!(models[1].id, "gemini-4-carbon");
         assert_eq!(models[1].supported_efforts, vec!["medium"]);
         assert!(models[2].supported_efforts.is_empty());
+    }
+
+    #[test]
+    fn opencode_local_models_do_not_require_an_auth_entry() {
+        let dir = std::env::temp_dir().join(format!("buadive-local-{}", uuid::Uuid::new_v4()));
+        let cfg = dir.join(".config/opencode");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("opencode.json"), r#"{"disabled_providers":["off"],
+            "provider":{"ollama":{"models":{"local":{}}},"off":{"models":{"hidden":{}}}}}"#).unwrap();
+        assert_eq!(read_opencode_preferred_models_from(&dir), ["ollama/local"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

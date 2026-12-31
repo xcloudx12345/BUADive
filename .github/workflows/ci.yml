@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, integrate/windows-main]
   push:
-    branches: [main]
+    branches: [main, integrate/windows-main]
   workflow_dispatch:
 
 permissions:
@@ -26,49 +26,3 @@ jobs:
         run: cargo test --locked --workspace
       - name: Run Dive Arena replay gates
         run: cargo run --locked -p buadive-app --bin buadive -- arena --trials 20
-
-  test-macos:
-    name: Test macOS (Apple Silicon)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check whether macOS support is present on this branch
-        id: mac
-        shell: bash
-        run: |
-          if [ -f crates/buadive-app/src/package/macos.rs ] && ! grep -q 'windows-msvc' rust-toolchain.toml; then
-            echo "supported=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "supported=false" >> "$GITHUB_OUTPUT"
-            echo "macOS backend is not present on this branch yet; skipping macOS tests."
-          fi
-      - name: Test workspace
-        if: steps.mac.outputs.supported == 'true'
-        run: cargo test --locked --workspace
-      - name: Run Dive Arena replay gates
-        if: steps.mac.outputs.supported == 'true'
-        run: cargo run --locked -p buadive-app --bin buadive -- arena --trials 20
-
-  test-linux:
-    name: Test Linux (X11 and AT-SPI)
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 0
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install Linux build and fixture dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libxtst6 libx11-dev \
-            python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core \
-            dbus-x11 xvfb xauth wmctrl
-      - name: Test workspace and live GTK fixture
-        run: |
-          ln -s /usr/bin/python3 "$RUNNER_TEMP/python3"
-          export PATH="$RUNNER_TEMP:$PATH"
-          cargo build --locked -p buadive-app
-          dbus-run-session -- xvfb-run -a bash scripts/test-linux.sh

@@ -516,6 +516,19 @@ impl UiSnapshot {
             if q.is_empty() {
                 return None;
             }
+            // Browsers expose a title-bar Close before the document and a
+            // second Close inside an open dialog. A name-only request should
+            // dismiss the unique in-page control. An explicit ID still wins.
+            if q == "close" {
+                if let Some(doc) = self.nodes.iter().position(|n| n.role == "doc") {
+                    let mut page = self.nodes[doc + 1..].iter().filter(|n| {
+                        n.role == "btn" && n.name.eq_ignore_ascii_case(&q)
+                    });
+                    if let (Some(only), None) = (page.next(), page.next()) {
+                        return Some(only);
+                    }
+                }
+            }
             // Prefer exact match on interactive node, then starts-with, then contains
             if let Some(n) = self
                 .nodes
@@ -835,6 +848,18 @@ mod tests {
         let blocked = excluded.to_compact_prompt(20);
         assert!(blocked.contains("EXCLUDED PRIVACY APP"));
         assert!(!blocked.contains("Confirm Save"));
+    }
+
+    #[test]
+    fn named_close_prefers_page_dialog_and_preserves_explicit_window_id() {
+        let mut snap = UiSnapshot::default();
+        let close = |id: &str| UiNode {
+            id: id.into(), name: "Close".into(), role: "btn".into(), is_enabled: true,
+            ..Default::default()
+        };
+        snap.nodes = vec![close("e1"), UiNode { role: "doc".into(), ..Default::default() }, close("e3")];
+        assert_eq!(snap.find_node(None, Some("Close")).unwrap().id, "e3");
+        assert_eq!(snap.find_node(Some("e1"), Some("Close")).unwrap().id, "e1");
     }
 
     #[test]

@@ -120,6 +120,8 @@ impl ContextSpeechCorrector {
             || ["mot de passe", "code secret", "code pin", "code de verification", "cle api", "code de confirmation"]
                 .iter()
                 .any(|kw| buadive_core::french::fold(&original).contains(kw))
+            || buadive_core::chinese::has_credential_marker(&original)
+            || buadive_core::bengali::has_credential_marker(&original)
         {
             return CorrectionOutcome {
                 raw_transcript: original.clone(),

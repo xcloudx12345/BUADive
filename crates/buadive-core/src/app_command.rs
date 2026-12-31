@@ -193,6 +193,9 @@ fn scan(raw: &str) -> Scan {
 
 /// The app commands in a complete utterance, in order, or `None` if it asks for anything else.
 pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
+    if let Some(cmds) = crate::chinese::app_commands(raw) {
+        return Some(cmds);
+    }
     let scan = scan(raw);
     (scan.rest.is_empty() && !scan.dangling && !scan.commands.is_empty()).then_some(scan.commands)
 }
@@ -200,6 +203,9 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
 /// Whether unfinished speech could still turn out to be only app commands. Until that is settled
 /// it must not start a task, and "stop listening" must not act before "... to music" is heard.
 pub fn may_become(raw: &str) -> bool {
+    if crate::chinese::may_become_app_command(raw) {
+        return true;
+    }
     let scan = scan(raw);
     if scan.rest.is_empty() {
         return raw.chars().any(char::is_alphanumeric);
@@ -258,6 +264,10 @@ mod tests {
             ("Cache le notch", vec![HideNotch]),
             ("Affiche l'encoche", vec![ShowNotch]),
             ("Ouvre tes paramètres", vec![OpenWindow]),
+            ("停止监听。", vec![StopListening]),
+            ("请隐藏灵动岛", vec![HideNotch]),
+            ("停止监听并隐藏灵动岛", vec![StopListening, HideNotch]),
+            ("显示灵动岛", vec![ShowNotch]),
         ] {
             assert_eq!(parse(text), Some(want), "{text}");
             assert!(may_become(text), "{text}");

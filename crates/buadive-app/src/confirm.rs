@@ -11,7 +11,8 @@
 //! - Also responds to mouse clicks (**Allow**, **Deny**, **Bypass all**) and keyboard
 //!   (`Y` = Allow, `N` / `Esc` = Deny)
 
-use buadive_core::SteeringHub;
+use crate::i18n::{self, tr};
+use buadive_core::{SteeringHub, UiLanguage};
 use buadive_cursor::set_confirm_dialog_hwnd;
 use buadive_cursor::typography::{draw_text, inter, measure_text};
 use buadive_voice::VoiceEngine;
@@ -75,20 +76,12 @@ pub enum HitBtn {
 impl ConfirmRequest {
     #[allow(dead_code)]
     pub fn format_body(&self) -> String {
-        let mut s = format!(
-            "Action: {}\nTarget: {}",
-            self.action.trim(),
-            if self.target.trim().is_empty() {
-                "Active window"
-            } else {
-                self.target.trim()
-            }
-        );
-        if !self.detail.trim().is_empty() {
-            s.push_str("\nDetails: ");
-            s.push_str(self.detail.trim());
-        }
-        s
+        self.format_body_for_lang(UiLanguage::English)
+    }
+
+    #[allow(dead_code)]
+    pub fn format_body_for_lang(&self, lang: UiLanguage) -> String {
+        i18n::confirm_body(lang, &self.action, &self.target, &self.detail)
     }
 }
 
@@ -96,6 +89,8 @@ fn is_refusal(word: &str) -> bool {
     matches!(
         word,
         "no" | "nope" | "nah" | "deny" | "denied" | "cancel" | "stop" | "abort" | "reject" | "don't"
+            // German, because "Okay, nein" would otherwise count as "okay"
+            | "nein" | "nicht" | "abbrechen"
     )
 }
 
@@ -111,6 +106,12 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
     if let Some(approved) = buadive_core::french::answer(transcript) {
+        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
+    if let Some(approved) = buadive_core::chinese::answer(transcript) {
+        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
+    if let Some(approved) = buadive_core::bengali::answer(transcript) {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
     let norm: String = transcript
@@ -204,6 +205,7 @@ impl SpokenAnswer {
 #[cfg(windows)]
 struct ActiveConfirm {
     req: ConfirmRequest,
+    lang: UiLanguage,
     scale: f32,
     hover: HitBtn,
     outcome: Option<ConfirmOutcome>,
@@ -322,12 +324,24 @@ pub fn render_confirm_card_pixmap(
     voice_listening: bool,
     heard: &str,
 ) -> Option<Pixmap> {
+    render_confirm_card_pixmap_for_lang(req, scale, hover, voice_listening, heard, UiLanguage::English)
+}
+
+#[allow(dead_code)]
+pub fn render_confirm_card_pixmap_for_lang(
+    req: &ConfirmRequest,
+    scale: f32,
+    hover: HitBtn,
+    voice_listening: bool,
+    heard: &str,
+    lang: UiLanguage,
+) -> Option<Pixmap> {
     let lw = CARD_W as f32;
     let lh = CARD_H as f32;
     let w = (lw * scale).round().max(1.0) as u32;
     let h = (lh * scale).round().max(1.0) as u32;
     let mut pm = Pixmap::new(w, h)?;
-    let tr = Transform::from_scale(scale, scale);
+    let tr_scale = Transform::from_scale(scale, scale);
 
     let mut paint = Paint::default();
     paint.anti_alias = true;
@@ -335,7 +349,7 @@ pub fn render_confirm_card_pixmap(
     // Obsidian monotone card body + crisp hairline border (no glow, no harsh warning colors)
     if let Some(body) = rounded_rect(1.0, 1.0, lw - 2.0, lh - 2.0, 16.0) {
         paint.set_color(Color::from_rgba8(11, 11, 13, 248));
-        pm.fill_path(&body, &paint, FillRule::Winding, tr, None);
+        pm.fill_path(&body, &paint, FillRule::Winding, tr_scale, None);
 
         paint.set_color(Color::from_rgba8(42, 42, 48, 255));
         let stroke = Stroke {
@@ -344,7 +358,7 @@ pub fn render_confirm_card_pixmap(
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pm.stroke_path(&body, &paint, &stroke, tr, None);
+        pm.stroke_path(&body, &paint, &stroke, tr_scale, None);
     }
 
     let font_reg = inter(false);
@@ -364,7 +378,7 @@ pub fn render_confirm_card_pixmap(
     if let Some(p) = shield.finish() {
         paint.set_color(Color::from_rgba8(228, 228, 232, 230));
         let st = Stroke { width: 1.35, line_join: LineJoin::Round, ..Stroke::default() };
-        pm.stroke_path(&p, &paint, &st, tr, None);
+        pm.stroke_path(&p, &paint, &st, tr_scale, None);
     }
 
     // Title
@@ -372,7 +386,7 @@ pub fn render_confirm_card_pixmap(
         draw_text(
             &mut pm,
             fb,
-            "Confirm action",
+            tr(lang, "Confirm action"),
             14.0 * scale,
             (38.0 * scale).round() as i32,
             (29.5 * scale).round() as i32,
@@ -382,19 +396,24 @@ pub fn render_confirm_card_pixmap(
 
     // Right-side monochrome voice hint pill
     let hint_text = if !heard.trim().is_empty() {
-        truncate_to_width(&format!("Heard: \"{}\"", heard.trim()), 180.0 * scale, 10.5 * scale, font_reg)
+        truncate_to_width(
+            &i18n::confirm_heard(lang, heard.trim()),
+            180.0 * scale,
+            10.5 * scale,
+            font_reg,
+        )
     } else if voice_listening {
-        "Say \"Yes\" or \"No\"".to_string()
+        tr(lang, "Say \"Yes\" or \"No\"").to_string()
     } else {
-        "Y = Allow · Esc = Deny".to_string()
+        tr(lang, "Y = Allow · Esc = Deny").to_string()
     };
     let hint_w = (measure_text(&hint_text, 10.5 * scale, font_reg) / scale + 16.0).min(196.0);
     let hint_x = lw - 16.0 - hint_w;
     if let Some(pill) = rounded_rect(hint_x, 14.0, hint_w, 21.0, 10.5) {
         paint.set_color(Color::from_rgba8(24, 24, 28, 255));
-        pm.fill_path(&pill, &paint, FillRule::Winding, tr, None);
+        pm.fill_path(&pill, &paint, FillRule::Winding, tr_scale, None);
         paint.set_color(Color::from_rgba8(48, 48, 56, 255));
-        pm.stroke_path(&pill, &paint, &Stroke { width: 0.9, ..Stroke::default() }, tr, None);
+        pm.stroke_path(&pill, &paint, &Stroke { width: 0.9, ..Stroke::default() }, tr_scale, None);
     }
     if let Some(fr) = font_reg {
         draw_text(
@@ -411,18 +430,22 @@ pub fn render_confirm_card_pixmap(
     // Subtle divider line
     paint.set_color(Color::from_rgba8(32, 32, 38, 255));
     if let Some(div) = rounded_rect(16.0, 44.0, lw - 32.0, 1.0, 0.5) {
-        pm.fill_path(&div, &paint, FillRule::Winding, tr, None);
+        pm.fill_path(&div, &paint, FillRule::Winding, tr_scale, None);
     }
 
     // Action + Target lines
     let action_line = truncate_to_width(
-        if req.action.trim().is_empty() { "Consequential action" } else { req.action.trim() },
+        if req.action.trim().is_empty() {
+            tr(lang, "Consequential action")
+        } else {
+            req.action.trim()
+        },
         (lw - 36.0) * scale,
         13.2 * scale,
         font_bold,
     );
     let target_raw = if req.target.trim().is_empty() {
-        "Active window".to_string()
+        tr(lang, "Active window").to_string()
     } else {
         req.target.trim().to_string()
     };
@@ -462,12 +485,12 @@ pub fn render_confirm_card_pixmap(
             Color::from_rgba8(20, 20, 24, 255)
         };
         paint.set_color(bg);
-        pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
+        pm.fill_path(&p, &paint, FillRule::Winding, tr_scale, None);
         paint.set_color(Color::from_rgba8(44, 44, 52, 255));
-        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr, None);
+        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr_scale, None);
     }
     if let Some(fr) = font_reg {
-        let lbl = "Bypass all";
+        let lbl = tr(lang, "Bypass all");
         let tw = measure_text(lbl, 11.5 * scale, Some(fr)) / scale;
         draw_text(
             &mut pm,
@@ -488,12 +511,12 @@ pub fn render_confirm_card_pixmap(
             Color::from_rgba8(28, 28, 34, 255)
         };
         paint.set_color(bg);
-        pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
+        pm.fill_path(&p, &paint, FillRule::Winding, tr_scale, None);
         paint.set_color(Color::from_rgba8(64, 64, 74, 255));
-        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr, None);
+        pm.stroke_path(&p, &paint, &Stroke { width: 1.0, ..Stroke::default() }, tr_scale, None);
     }
     if let Some(fb) = font_bold {
-        let lbl = "Deny";
+        let lbl = tr(lang, "Deny");
         let tw = measure_text(lbl, 12.0 * scale, Some(fb)) / scale;
         draw_text(
             &mut pm,
@@ -514,10 +537,10 @@ pub fn render_confirm_card_pixmap(
             Color::from_rgba8(236, 236, 240, 255)
         };
         paint.set_color(bg);
-        pm.fill_path(&p, &paint, FillRule::Winding, tr, None);
+        pm.fill_path(&p, &paint, FillRule::Winding, tr_scale, None);
     }
     if let Some(fb) = font_bold {
-        let lbl = "Allow";
+        let lbl = tr(lang, "Allow");
         let tw = measure_text(lbl, 12.0 * scale, Some(fb)) / scale;
         draw_text(
             &mut pm,
@@ -537,12 +560,13 @@ pub fn render_confirm_card_pixmap(
 fn present_confirm_window(hwnd: HWND) {
     let guard = state_slot().lock();
     let Some(st) = guard.as_ref() else { return };
-    let Some(pm) = render_confirm_card_pixmap(
+    let Some(pm) = render_confirm_card_pixmap_for_lang(
         &st.req,
         st.scale,
         st.hover,
         st.voice_listening,
         &st.heard,
+        st.lang,
     ) else {
         return;
     };
@@ -748,40 +772,61 @@ unsafe extern "system" fn confirm_wnd_proc(
 
 /// Shows the sleek dark monotone confirmation popup (without voice/hub context, e.g. MCP/CLI).
 pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
-    request_human_confirmation_live(req, None, None)
+    request_human_confirmation_live_with_lang(req, None, None, UiLanguage::English)
+}
+
+/// Shows the confirmation popup in English (backwards-compatible wrapper).
+#[allow(dead_code)]
+pub fn request_human_confirmation_live(
+    req: &ConfirmRequest,
+    voice: Option<VoiceEngine>,
+    hub: Option<SteeringHub>,
+) -> ConfirmOutcome {
+    request_human_confirmation_live_with_lang(req, voice, hub, UiLanguage::English)
 }
 
 /// Return answers "Deny", so a key pressed as the dialog appears can't approve anything.
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 fn confirm_script(req: &ConfirmRequest) -> String {
+    confirm_script_for_lang(req, UiLanguage::English)
+}
+
+#[cfg(target_os = "macos")]
+fn confirm_script_for_lang(req: &ConfirmRequest, lang: UiLanguage) -> String {
     let body = req
-        .format_body()
+        .format_body_for_lang(lang)
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n");
+    let title = tr(lang, "BUA Dive — Confirm");
+    let bypass = tr(lang, "Bypass all");
+    let deny = tr(lang, "Deny");
+    let allow = tr(lang, "Allow");
     format!(
-        "button returned of (display dialog \"{body}\" with title \"BUA Dive — Confirm\" buttons {{\"Bypass all\", \"Deny\", \"Allow\"}} default button \"Deny\" cancel button \"Deny\")"
+        "button returned of (display dialog \"{body}\" with title \"{title}\" buttons {{\"{bypass}\", \"{deny}\", \"{allow}\"}} default button \"{deny}\" cancel button \"{deny}\")"
     )
 }
 
 /// Shows the confirmation prompt with live voice Yes/No approval, Stop/Esc cancellation,
 /// and a 1-click "Bypass all" button.
 #[cfg(target_os = "macos")]
-pub fn request_human_confirmation_live(
+pub fn request_human_confirmation_live_with_lang(
     req: &ConfirmRequest,
     _voice: Option<VoiceEngine>,
     _hub: Option<SteeringHub>,
+    lang: UiLanguage,
 ) -> ConfirmOutcome {
-    let script = confirm_script(req);
+    let script = confirm_script_for_lang(req, lang);
     let out = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .output();
     match out {
         Ok(o) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);
-            if txt.contains("Bypass") {
+            if txt.contains("Bypass") || txt.contains(tr(lang, "Bypass all")) {
                 ConfirmOutcome::BypassAll
-            } else if txt.contains("Allow") {
+            } else if txt.contains("Allow") || txt.contains(tr(lang, "Allow")) {
                 ConfirmOutcome::Approved
             } else {
                 ConfirmOutcome::Denied
@@ -794,10 +839,11 @@ pub fn request_human_confirmation_live(
 /// Shows the sleek dark monotone confirmation popup with live voice Yes/No approval,
 /// Stop/Esc cancellation, and a 1-click "Bypass all" button.
 #[cfg(windows)]
-pub fn request_human_confirmation_live(
+pub fn request_human_confirmation_live_with_lang(
     req: &ConfirmRequest,
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
+    lang: UiLanguage,
 ) -> ConfirmOutcome {
     let mut started_mic_temporarily = false;
     let voice_listening = if let Some(ref v) = voice {
@@ -858,6 +904,7 @@ pub fn request_human_confirmation_live(
         let scale = dpi.clamp(1.0, 2.5);
         *state_slot().lock() = Some(ActiveConfirm {
             req: req.clone(),
+            lang,
             scale,
             hover: HitBtn::None,
             outcome: None,
@@ -914,6 +961,19 @@ mod tests {
     }
 
     #[test]
+    fn chinese_refusals_win_and_only_a_clear_yes_approves() {
+        for no in ["不要", "取消", "拒绝", "好的，别发", "不行", "算了", "停下", "不"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
+        for yes in ["允许", "好的", "可以", "同意", "好的，允许", "确认", "没问题"] {
+            assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
+        }
+        for unclear in ["可以吗？", "好不好", "这是什么", "帮我发一条消息"] {
+            assert_eq!(classify_voice_approval(unclear), None, "{unclear}");
+        }
+    }
+
+    #[test]
     fn voice_yes_no_and_bypass_phrases_classify_accurately() {
         for yes in ["Yes", "yeah go ahead", "allow it", "approve", "send it", "okay"] {
             assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
@@ -951,6 +1011,13 @@ mod tests {
         }
         assert_eq!(classify_voice_approval("Ya, lanjutkan"), Some(ConfirmOutcome::Approved));
         assert_eq!(classify_voice_approval("Itu apa ya?"), None);
+    }
+
+    #[test]
+    fn german_refusals_win_over_an_english_yes() {
+        for no in ["Nein", "Okay, nein", "Nein, ok", "Nicht senden, okay", "Abbrechen", "Nein, bypass all"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
     }
 
     #[test]
@@ -1028,13 +1095,48 @@ mod tests {
         }
         assert_eq!(buadive_cursor::confirm_dialog_hwnd(), 0);
     }
+
+    #[test]
+    fn renders_chinese_confirm_card_and_formats_chinese_body() {
+        let req = ConfirmRequest {
+            action: "点击「发送」".into(),
+            target: "微信".into(),
+            detail: "发送消息".into(),
+        };
+        let body = req.format_body_for_lang(UiLanguage::ChineseSimplified);
+        assert!(body.contains("操作：点击「发送」"), "{body}");
+        assert!(body.contains("目标：微信"), "{body}");
+        assert!(body.contains("详情：发送消息"), "{body}");
+
+        let pm = render_confirm_card_pixmap_for_lang(
+            &req,
+            1.5,
+            HitBtn::Allow,
+            true,
+            "",
+            UiLanguage::ChineseSimplified,
+        )
+        .unwrap();
+        assert_eq!(pm.width(), (CARD_W as f32 * 1.5).round() as u32);
+        assert_eq!(pm.height(), (CARD_H as f32 * 1.5).round() as u32);
+        assert!(pm.pixels().iter().any(|p| p.alpha() > 0));
+
+        #[cfg(target_os = "macos")]
+        {
+            let script = confirm_script_for_lang(&req, UiLanguage::ChineseSimplified);
+            assert!(script.contains("BUA Dive — 操作确认"), "{script}");
+            assert!(script.contains(r#"default button "拒绝""#), "{script}");
+            assert!(script.contains(r#"{"全部放行", "拒绝", "允许"}"#), "{script}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub fn request_human_confirmation_live(
+pub fn request_human_confirmation_live_with_lang(
     req: &ConfirmRequest,
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
+    lang: UiLanguage,
 ) -> ConfirmOutcome {
     use std::{io::Write, process::Stdio};
     let mut started_mic_temporarily = false;
@@ -1049,31 +1151,36 @@ pub fn request_human_confirmation_live(
         voice: voice.clone(),
         started_mic_temporarily,
     };
-    let request = || -> anyhow::Result<i32> {
-        let mut child = buadive_core::linux::python(
-            r#"
+    let title = tr(lang, "BUA Dive — Confirm");
+    let bypass = tr(lang, "Bypass all");
+    let deny = tr(lang, "Deny");
+    let allow = tr(lang, "Allow");
+    let script = format!(
+        r#"
 import gi, sys
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
-dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, text="BUA Dive — Confirm")
-dialog.set_title("BUA Dive — Confirm")
+dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.QUESTION, text={title:?})
+dialog.set_title({title:?})
 dialog.format_secondary_text(sys.stdin.read())
-dialog.add_button("Bypass all", 12)
-dialog.add_button("Deny", 10)
-dialog.add_button("Allow", 11)
+dialog.add_button({bypass:?}, 12)
+dialog.add_button({deny:?}, 10)
+dialog.add_button({allow:?}, 11)
 dialog.set_default_response(10)
 dialog.set_keep_above(True)
 answer = dialog.run()
 sys.exit(answer if answer in (11, 12) else 10)
-"#,
-        )
-        .stdin(Stdio::piped())
-        .spawn()?;
+"#
+    );
+    let request = || -> anyhow::Result<i32> {
+        let mut child = buadive_core::linux::python(&script)
+            .stdin(Stdio::piped())
+            .spawn()?;
         child
             .stdin
             .take()
             .unwrap()
-            .write_all(req.format_body().as_bytes())?;
+            .write_all(req.format_body_for_lang(lang).as_bytes())?;
         let mut answer = SpokenAnswer::default();
         loop {
             if hub.as_ref().is_some_and(|h| h.is_cancelled()) {

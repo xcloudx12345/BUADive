@@ -1,12 +1,14 @@
+use crate::i18n::{self, tr};
 use anyhow::{anyhow, Result};
 use buadive_agent::{AgentHarness, harness::{Activity, LiveStatus}};
-use buadive_core::{AppConfig, NotchMode, SteeringHub};
+use buadive_core::{AppConfig, NotchMode, SteeringHub, UiLanguage};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
 use buadive_cursor::typography::{inter, char_advance, draw_text};
 use keyframe::ease;
 use keyframe::functions::{EaseInOutCubic, EaseInOutQuart, EaseInOutQuad, EaseOutCubic};
 use parking_lot::RwLock;
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -104,6 +106,7 @@ impl TrayCommand {
 }
 
 struct NotchRows<'a> {
+    lang: UiLanguage,
     flash: Option<(&'a str, f32)>,
     activity: Activity,
     clock: &'a str,
@@ -279,6 +282,7 @@ struct NotchWindowState {
     text_session: u64,
     /// When the reply last written on the screen was published.
     caption: Option<Instant>,
+    bubble: Option<Instant>,
     drafted: String,
     draft_at: Option<[u8; 2]>,
 }
@@ -342,6 +346,7 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         pending_surrogate: None,
         text_session: buadive_voice::next_session(),
         caption: None,
+        bubble: None,
         drafted: String::new(),
         draft_at: None,
     });
@@ -387,9 +392,10 @@ fn trigger_dive_lens_point(hwnd: Window) {
             rev,
         );
         let _ = sel.show_preview();
+        let lang = st.shared.config.read().ui_language;
         st.shared
             .harness
-            .set_status_text("Dive Lens pinned · ask or act (Esc to clear)");
+            .set_status_text(tr(lang, "Dive Lens pinned · ask or act (Esc to clear)"));
         st.shared
             .hub
             .send(buadive_core::SteerEvent::prepare_session(""));
@@ -445,7 +451,8 @@ fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, o
 
 /// The agent's status as the notch shows it. A reply written on the screen doesn't hold the notch open.
 fn live_status(st: &NotchWindowState) -> LiveStatus {
-    notch_status(st.shared.harness.status(), st.shared.config.read().shows_answers_on_screen())
+    let cfg = st.shared.config.read();
+    notch_status(st.shared.harness.status(), cfg.shows_answers_on_screen() || cfg.reply_bubbles)
 }
 
 fn notch_status(mut live: LiveStatus, on_screen: bool) -> LiveStatus {
@@ -753,7 +760,8 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
             st.hovered_stop = false;
             st.dismissed_output_at = live.output_updated_at;
             if live.running {
-                st.shared.harness.set_status_text("Stopping…");
+                let lang = st.shared.config.read().ui_language;
+                st.shared.harness.set_status_text(tr(lang, "Stopping…"));
             }
             st.stop_flash_until = Some(Instant::now() + Duration::from_millis(240));
             start_animation(hwnd, st);
@@ -980,7 +988,7 @@ fn expanded_detail_lines(
     };
     let trimmed = source.trim();
     if trimmed.is_empty() {
-        return vec!["(empty)".to_string()];
+        return vec![tr(rows.lang, "(empty)").to_string()];
     }
     wrap_text_lines(trimmed, font, font_px, max_w, MAX_EXPAND_LINES)
 }
@@ -1115,7 +1123,18 @@ fn tick_notch_animation(hwnd: Window) {
         let on_screen = st.shared.config.read().shows_answers_on_screen();
         let asking = waiting_for_reply(&live);
         update_caption(st, &live, on_screen && !asking);
-        let live = notch_status(live, on_screen);
+        if st.shared.config.read().reply_bubbles {
+            let status = st.shared.harness.status();
+            if let Some(at) = status.output_updated_at {
+                if st.bubble != Some(at) && !status.output_quiet {
+                    st.bubble = Some(at);
+                    buadive_cursor::bubbles::show(&status.output_text);
+                }
+            }
+        } else if st.bubble.take().is_some() {
+            buadive_cursor::bubbles::clear();
+        }
+        let live = notch_status(live, on_screen || st.shared.config.read().reply_bubbles);
         if live.running
             && !st.typing_active
             && !buadive_cursor::is_synthetic_escape_active()
@@ -1126,7 +1145,10 @@ fn tick_notch_animation(hwnd: Window) {
             st.shared.hub.request_cancel();
         }
         let listening = st.shared.voice.is_listening();
-        let active_provider = st.shared.config.read().provider.clone();
+        let (active_provider, lang) = {
+            let cfg = st.shared.config.read();
+            (cfg.provider.clone(), cfg.ui_language)
+        };
         let cli_startup = st
             .shared
             .harness
@@ -1166,8 +1188,9 @@ fn tick_notch_animation(hwnd: Window) {
         let mic_feedback = st.mic_until.is_some_and(|end| Instant::now() < end);
         let typing = st.typing_active || !st.draft.is_empty();
         st.expanded = typing || (cfg!(windows) && reading_aloud) || mic_feedback || listening || live.running || output_active || cli_booting || st.expanded_row.is_some();
-        let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until);
+        let speech_str = resolve_speech_text(&voice, &live, st.stop_flash_until, lang);
         let rows = NotchRows {
+            lang,
             speech: &speech_str,
             flash: None,
             activity: live.activity,
@@ -1243,9 +1266,10 @@ fn resolve_speech_text(
     voice: &buadive_voice::VoiceUiState,
     live: &buadive_agent::LiveStatus,
     stop_flash_until: Option<Instant>,
+    lang: UiLanguage,
 ) -> String {
     if stop_flash_until.is_some_and(|until| Instant::now() < until) {
-        return "Stopped".to_string();
+        return tr(lang, "Stopped").to_string();
     }
     if !voice.partial_transcript.is_empty() {
         voice.partial_transcript.clone()
@@ -1256,7 +1280,7 @@ fn resolve_speech_text(
     } else if !live.goal.is_empty() {
         live.goal.clone()
     } else if voice.listening {
-        "Listening…".to_string()
+        tr(lang, "Listening…").to_string()
     } else {
         String::new()
     }
@@ -1265,6 +1289,13 @@ fn resolve_speech_text(
 fn flash_strength(since_start: f32, since_last: f32) -> f32 {
     let t = (since_start / 0.18).min((1.95 - since_last) / 0.33).clamp(0., 1.);
     t * t * (3. - 2. * t)
+}
+
+fn notch_hidden(st: &NotchWindowState) -> bool {
+    let cfg = st.shared.config.read();
+    cfg.hide_notch || (cfg.speech_only_notch && !(st.shared.voice.is_listening()
+        && (cfg.hotkeys.hold_to_talk || st.shared.voice.ui_state().last_voice_frame
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(900)))))
 }
 
 fn render_and_present(hwnd: Window) {
@@ -1282,13 +1313,14 @@ fn render_frame(hwnd: Window, snapshot: Option<(buadive_voice::VoiceUiState, Liv
         let cfg = st.shared.config.read();
         platform::position_preferences(cfg.notch_position, cfg.notch_auto_avoid, live.running);
     }
-    let (hidden, floating, bottom) = {
+    let hidden = notch_hidden(st);
+    let (floating, bottom) = {
         let cfg = st.shared.config.read();
         #[cfg(windows)]
         let detached = platform::detached();
         #[cfg(not(windows))]
         let detached = false;
-        (cfg.hide_notch, cfg.floating_notch || cfg.bottom_notch || detached, cfg.bottom_notch)
+        (cfg.floating_notch || cfg.bottom_notch || detached, cfg.bottom_notch)
     };
     if hidden {
         st.press_origin = None;
@@ -1305,7 +1337,10 @@ fn render_frame(hwnd: Window, snapshot: Option<(buadive_voice::VoiceUiState, Liv
         st.motion.sync_idle_lift(floating);
     }
     let listening = st.shared.voice.is_listening();
-    let active_provider = st.shared.config.read().provider.clone();
+    let (active_provider, lang) = {
+        let cfg = st.shared.config.read();
+        (cfg.provider.clone(), cfg.ui_language)
+    };
     let cli_startup = st
         .shared
         .harness
@@ -1319,13 +1354,14 @@ fn render_frame(hwnd: Window, snapshot: Option<(buadive_voice::VoiceUiState, Liv
     );
     let compact = st.motion.shows_compact();
     let speaking = mic_speaking(listening, &voice, &st.wave.bars);
-    let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
+    let speech = resolve_speech_text(&voice, &live, st.stop_flash_until, lang);
     let (activity, tools) = if compact {
         live.compact_tool().unwrap_or((live.activity, ""))
     } else {
         (live.activity, live.tool_text.as_str())
     };
     let rows = NotchRows {
+        lang,
         speech: &speech,
         flash: live.action_flash.as_ref().and_then(|(start, last, label)| {
             let strength = flash_strength(start.elapsed().as_secs_f32(), last.elapsed().as_secs_f32());
@@ -1387,19 +1423,20 @@ enum CompactPhase {
     Done,
 }
 
-fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str, String) {
+fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, Cow<'a, str>, String) {
+    let lang = rows.lang;
     // Active execution (Thinking / Acting / Reading / Verifying / Watching) always takes priority
     // over any background warm-up so the user sees live progress immediately.
     if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
-        return (CompactPhase::NetworkAlert, net, String::new());
+        return (CompactPhase::NetworkAlert, Cow::Borrowed(net), String::new());
     }
     if rows.running && rows.output.starts_with("[ASK] ") {
-        return (CompactPhase::Watching, "Cần bạn chọn", "Gõ hoặc nói".into());
+        return (CompactPhase::Watching, Cow::Borrowed("Cần bạn chọn"), "Gõ hoặc nói".into());
     }
     if rows.running {
         return match rows.activity {
             Activity::StartingCli => {
-                let lbl = rows.cli_startup.unwrap_or_else(|| {
+                let raw = rows.cli_startup.unwrap_or_else(|| {
                     if rows.thinking.contains("agy") {
                         "Starting agy acp…"
                     } else if rows.thinking.contains("Codex") {
@@ -1410,59 +1447,94 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
                         "Starting CLI…"
                     }
                 });
-                (CompactPhase::StartingCli, lbl, "First start".into())
+                let lbl = if lang == UiLanguage::English {
+                    Cow::Borrowed(raw)
+                } else {
+                    Cow::Owned(i18n::localize_cli_startup(lang, raw))
+                };
+                (CompactPhase::StartingCli, lbl, tr(lang, "First start").into())
             }
             Activity::Thinking => {
                 // Only the public, user-facing plan is published in LiveStatus.
                 let plan = rows.thinking.lines().map(str::trim).find(|s| !s.is_empty())
                     .filter(|s| !s.starts_with("Planning the next step with ") && !s.starts_with("First-time CLI startup"));
-                (CompactPhase::Thinking, plan.unwrap_or("Planning the next step"), String::new())
+                (
+                    CompactPhase::Thinking,
+                    Cow::Borrowed(plan.unwrap_or(tr(lang, "Planning the next step"))),
+                    String::new(),
+                )
             }
-            Activity::Verifying => (CompactPhase::Verifying, "Checking the result", String::new()),
+            Activity::Verifying => (
+                CompactPhase::Verifying,
+                Cow::Borrowed(tr(lang, "Checking the result")),
+                String::new(),
+            ),
             Activity::Acting | Activity::Reading | Activity::Watching => {
                 let (phase, fallback) = match rows.activity {
-                    Activity::Reading => (CompactPhase::Reading, "Reading the screen"),
-                    Activity::Watching => (CompactPhase::Watching, "Watching for changes"),
-                    _ => (CompactPhase::Acting, "Working"),
+                    Activity::Reading => (CompactPhase::Reading, tr(lang, "Reading the screen")),
+                    Activity::Watching => (CompactPhase::Watching, tr(lang, "Watching for changes")),
+                    _ => (CompactPhase::Acting, tr(lang, "Working")),
                 };
                 let label = rows.tools.trim().trim_end_matches('…');
                 let label = if label.is_empty() { rows.flash.map_or(fallback, |(text, _)| text) } else { label };
-                (phase, label, String::new())
+                (phase, Cow::Borrowed(label), String::new())
             }
-            Activity::Idle => (CompactPhase::Thinking, "Working", String::new()),
+            Activity::Idle => (CompactPhase::Thinking, Cow::Borrowed(tr(lang, "Working")), String::new()),
         };
     }
     if rows.reading_aloud {
-        let hint = if rows.listening || rows.monitoring { "Say “quiet” to stop" } else { "" };
-        return (CompactPhase::Speaking, "Reading aloud", hint.into());
+        let hint = if rows.listening || rows.monitoring { tr(lang, "Say “quiet” to stop") } else { "" };
+        return (CompactPhase::Speaking, Cow::Borrowed(tr(lang, "Reading aloud")), hint.into());
     }
     if rows.speaking {
         #[cfg(target_os = "linux")]
         let sub = rows.partial.to_string();
         #[cfg(not(target_os = "linux"))]
-        let sub = if !rows.speech.is_empty() && rows.speech != "Listening…" && rows.speech != "Stopped" {
-            rows.speech.to_string()
-        } else {
-            String::new()
+        let sub = {
+            let listening_lbl = tr(lang, "Listening…");
+            let stopped_lbl = tr(lang, "Stopped");
+            if !rows.speech.is_empty()
+                && rows.speech != "Listening…"
+                && rows.speech != "Stopped"
+                && rows.speech != listening_lbl
+                && rows.speech != stopped_lbl
+            {
+                rows.speech.to_string()
+            } else {
+                String::new()
+            }
         };
-        return (CompactPhase::Speaking, "Speaking", sub);
+        return (CompactPhase::Speaking, Cow::Borrowed(tr(lang, "Speaking")), sub);
     }
     if let Some(cli) = rows.cli_startup {
-        return (CompactPhase::StartingCli, cli, "First start".into());
+        let lbl = if lang == UiLanguage::English {
+            Cow::Borrowed(cli)
+        } else {
+            Cow::Owned(i18n::localize_cli_startup(lang, cli))
+        };
+        return (CompactPhase::StartingCli, lbl, tr(lang, "First start").into());
     }
     if let Some(net) = rows.network_badge {
-        return (CompactPhase::NetworkAlert, net, String::new());
+        return (CompactPhase::NetworkAlert, Cow::Borrowed(net), String::new());
     }
     if rows.listening {
-        return (CompactPhase::Listening, "Listening", String::new());
+        return (CompactPhase::Listening, Cow::Borrowed(tr(lang, "Listening")), String::new());
     }
     if !rows.output.trim().is_empty() {
         if cfg!(windows) && !rows.show_compact_output {
-            return (CompactPhase::Done, "Reply", rows.output.trim().replace('\n', " "));
+            return (CompactPhase::Done, Cow::Borrowed(tr(lang, "Reply")), rows.output.trim().replace('\n', " "));
         }
-        return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
+        return (
+            CompactPhase::Done,
+            Cow::Borrowed(tr(lang, "Done")),
+            rows.output.trim().replace('\n', " "),
+        );
     }
-    (CompactPhase::Listening, if rows.monitoring { "Standby" } else { "Muted" }, String::new())
+    (
+        CompactPhase::Listening,
+        Cow::Borrowed(tr(lang, if rows.monitoring { "Standby" } else { "Muted" })),
+        String::new(),
+    )
 }
 
 /// Smooth ping-pong cycle in `[0.0, 1.0]` driven by `keyframe::ease`.
@@ -1795,7 +1867,7 @@ fn paint_compact_notch(
         // Leave room for a live correction, even when the current plan is long.
         let transcribing = rows.listening && !rows.partial.is_empty();
         let limit = if transcribing { max_text_w * 0.45 } else { max_text_w };
-        let shown_primary = truncate_head(primary_label, fb, primary_px, limit);
+        let shown_primary = truncate_head(&primary_label, fb, primary_px, limit);
         draw_text(
             &mut frame,
             fb,
@@ -1889,10 +1961,17 @@ fn paint_compact_notch(
             if pages > 1 && extra_h >= page_size as f32 * COMPACT_OUT_LINE_H + 35. {
                 let baseline = ((lh - 11.) * scale) as i32;
                 let number = format!("{} / {pages}", page + 1);
+                let prev_label = tr(rows.lang, "Previous");
+                let next_label = tr(rows.lang, "Next");
+                let next_x = if rows.lang == UiLanguage::English {
+                    lw - 45.
+                } else {
+                    lw - 16. - buadive_cursor::typography::measure_text(next_label, px, Some(fr)) / scale
+                };
                 for (label, x, enabled) in [
-                    ("Previous", 16., page > 0),
+                    (prev_label, 16., page > 0),
                     (number.as_str(), lw / 2. - 14., false),
-                    ("Next", lw - 45., page + 1 < pages),
+                    (next_label, next_x, page + 1 < pages),
                 ] {
                     let color = if enabled { (239, 239, 241) } else { (133, 133, 142) };
                     draw_text(&mut frame, fr, label, px, (x * scale) as i32, baseline, scale_rgb(color, out_alpha));
@@ -2151,29 +2230,30 @@ fn paint_notch(
 
     // A steady monochrome label and motion signature remain visible even before the first token.
     // Surface first-time CLI cold-start status and degraded/offline internet distinctly!
+    let lang = rows.lang;
     let (phase_owned, active_row) = if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
         (net.to_string(), 1usize)
     } else if rows.running {
         match rows.activity {
             Activity::StartingCli => (
-                rows.cli_startup.unwrap_or("Starting CLI…").to_string(),
+                i18n::localize_cli_startup(lang, rows.cli_startup.unwrap_or("Starting CLI…")),
                 1usize,
             ),
-            Activity::Thinking => ("Thinking".to_string(), 1),
-            Activity::Verifying => ("Verifying".to_string(), 1),
-            Activity::Reading => ("Reading".to_string(), 2),
-            Activity::Acting => ("Acting".to_string(), 2),
-            Activity::Watching => ("Watching".to_string(), 2),
-            Activity::Idle => ("Working".to_string(), 1),
+            Activity::Thinking => (tr(lang, "Thinking").to_string(), 1),
+            Activity::Verifying => (tr(lang, "Verifying").to_string(), 1),
+            Activity::Reading => (tr(lang, "Reading").to_string(), 2),
+            Activity::Acting => (tr(lang, "Acting").to_string(), 2),
+            Activity::Watching => (tr(lang, "Watching").to_string(), 2),
+            Activity::Idle => (tr(lang, "Working").to_string(), 1),
         }
     } else if rows.speaking {
-        ("Speaking".to_string(), 0)
+        (tr(lang, "Speaking").to_string(), 0)
     } else if let Some(cli) = rows.cli_startup {
-        (cli.to_string(), 1usize)
+        (i18n::localize_cli_startup(lang, cli), 1usize)
     } else if let Some(net_badge) = rows.network_badge {
         (net_badge.to_string(), 1usize)
     } else if rows.listening {
-        ("Listening".to_string(), 0)
+        (tr(lang, "Listening").to_string(), 0)
     } else {
         (String::new(), 0)
     };
@@ -2210,9 +2290,9 @@ fn paint_notch(
         let max_w = (right - text_x - 14.).max(30.) * scale;
         let size = 13.0 * scale;
         let shown = if !rows.listening && !rows.running {
-            if rows.monitoring { "Standby" } else { "Muted" }.to_string()
+            tr(lang, if rows.monitoring { "Standby" } else { "Muted" }).to_string()
         } else if rows.speech.is_empty() {
-            "Listening…".to_string()
+            tr(lang, "Listening…").to_string()
         } else {
             truncate_tail(rows.speech, f, size, max_w)
         };
@@ -2228,9 +2308,9 @@ fn paint_notch(
     }
 
     let row_specs = [
-        (1, "Plan", rows.thinking, (215, 215, 220)),
-        (2, "Tools", rows.tools, (184, 184, 192)),
-        (3, "Reply", rows.output, (238, 238, 244)),
+        (1, tr(lang, "Plan"), rows.thinking, (215, 215, 220)),
+        (2, tr(lang, "Tools"), rows.tools, (184, 184, 192)),
+        (3, tr(lang, "Reply"), rows.output, (238, 238, 244)),
     ];
     for (r_idx, label, content, text_rgb) in row_specs {
         let (y0, y1) = g.row_y[r_idx];
@@ -2269,7 +2349,15 @@ fn paint_notch(
             let size = if r_idx == 3 { 12.2 * scale } else { 11.6 * scale };
             let flat = content.trim().replace('\n', "  ");
             let display = if flat.is_empty() {
-                if active { format!("{phase}…") } else { "—".into() }
+                if active {
+                    if phase.ends_with('…') {
+                        phase.to_string()
+                    } else {
+                        format!("{phase}…")
+                    }
+                } else {
+                    "—".into()
+                }
             } else {
                 truncate_head(&flat, f, size, max_w)
             };
@@ -2451,6 +2539,7 @@ fn action_flash_holds_through_a_burst_and_fades_out() {
 #[test]
 fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
     let base = NotchRows {
+        lang: UiLanguage::English,
         flash: None,
         activity: Activity::Idle,
         clock: "",
@@ -2547,6 +2636,18 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
     assert_eq!(resolve_compact_phase(&reading).1, "Capturing screen");
     let planning = NotchRows { activity: Activity::Thinking, thinking: "Find the controls tab.\nNext.", ..reading };
     assert_eq!(resolve_compact_phase(&planning).1, "Find the controls tab.");
+
+    let zh_base = NotchRows { lang: UiLanguage::ChineseSimplified, ..base };
+    assert_eq!(resolve_compact_phase(&zh_base).1, "聆听中");
+    assert_eq!(resolve_compact_phase(&NotchRows { listening: false, ..zh_base }).1, "已静音");
+    assert_eq!(resolve_compact_phase(&NotchRows { listening: false, monitoring: true, ..zh_base }).1, "待命中");
+    let zh_cli = NotchRows {
+        cli_startup: Some("Starting agy acp…"),
+        activity: Activity::StartingCli,
+        ..zh_base
+    };
+    let (p, lbl, sub) = resolve_compact_phase(&zh_cli);
+    assert!(p == CompactPhase::StartingCli && lbl == "正在启动 agy acp…" && sub == "首次启动");
 }
 
 #[test]
@@ -2790,6 +2891,7 @@ pub fn preview(path: &str) -> Result<()> {
         "Drawing the roof and windows".to_string(),
     ];
     let rows = NotchRows {
+        lang: UiLanguage::English,
         flash: None,
         activity: Activity::Idle,
         clock: "14:08:37",

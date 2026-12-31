@@ -1434,6 +1434,7 @@ def main() -> None:
     ap.add_argument("--n-showui-desktop", type=int, default=6500)
     ap.add_argument("--n-showui-web-pages", type=int, default=2500)
     ap.add_argument("--n-os-atlas-screens", type=int, default=0)
+    ap.add_argument("--signal-groups", type=int, default=0, help="Optional v3 temporal groups (6 rows each)")
     ap.add_argument("--n-stream", type=int, default=3200)
     ap.add_argument("--n-gh-highlight", type=int, default=1200)
     ap.add_argument("--n-chess", type=int, default=900)
@@ -1469,6 +1470,12 @@ def main() -> None:
     val_all = dom_va + vis_va + svis_va + str_va + oj_va + eyes_r_va + seye_va + beye_va
     rng.shuffle(train_all)
     rng.shuffle(val_all)
+
+    if args.signal_groups > 0:
+        from temporal_pairs import build_pairs
+        train_all.extend(build_pairs(args.out_dir, args.signal_groups, args.seed, False))
+        val_all.extend(build_pairs(args.out_dir, max(1, args.signal_groups // 10), args.seed, True))
+        random.Random(args.seed).shuffle(train_all)
 
     def write_jsonl(path: Path, items: list[dict]) -> None:
         with path.open("w", encoding="utf-8") as f:

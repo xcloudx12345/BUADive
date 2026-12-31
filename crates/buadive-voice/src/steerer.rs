@@ -185,6 +185,12 @@ impl IncrementalWordSteerer {
         if trimmed.is_empty() {
             return SteerDecision::None;
         }
+        // A queued request must not interrupt the current task as a partial.
+        if ["after that ", "after that, ", "queue this ", "queue this: ", "when you're done, "]
+            .iter().any(|prefix| trimmed.to_ascii_lowercase().starts_with(prefix))
+        {
+            return SteerDecision::None;
+        }
         // "Don't do the ..." or "Okay okay scratch this ..." can refer to a paused task.
         // Strip leading conversational filler before checking control phrases so a partial
         // never spawns a zombie discard fragment onto the task stack.
@@ -434,8 +440,10 @@ fn has_actionable_starter(words: &[String]) -> bool {
     if meaningful.len() == 1
         && (buadive_core::russian::is_bare_verb(&meaningful[0])
             || buadive_core::arabic::is_bare_verb(&meaningful[0])
+            || buadive_core::bengali::is_bare_verb(&meaningful[0])
             || buadive_core::romanian::is_bare_verb(&meaningful[0])
-            || buadive_core::french::is_bare_verb(&meaningful[0]))
+            || buadive_core::french::is_bare_verb(&meaningful[0])
+            || buadive_core::chinese::is_bare_verb(&meaningful[0]))
     {
         return false;
     }
@@ -563,8 +571,10 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     if is_complete_two_word_local(text)
         && !buadive_core::russian::may_continue(raw)
         && !buadive_core::arabic::may_continue(raw)
+        && !buadive_core::bengali::may_continue(raw)
         && !buadive_core::romanian::may_continue(raw)
         && !buadive_core::french::may_continue(raw)
+        && !buadive_core::chinese::may_continue(raw)
     {
         return SteerSignal::DirectLocal;
     }
@@ -623,8 +633,10 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 fn is_filler_word(clean: &str) -> bool {
     buadive_core::russian::is_filler(clean)
         || buadive_core::arabic::is_filler(clean)
+        || buadive_core::bengali::is_filler(clean)
         || buadive_core::romanian::is_filler(clean)
         || buadive_core::french::is_filler(clean)
+        || buadive_core::chinese::is_filler(clean)
         || matches!(
         clean,
         "uh" | "um"
@@ -1079,6 +1091,59 @@ mod tests {
         // The model still gets the original words.
         assert!(matches!(s.on_partial("Dessine une maison avec un toit ", false),
             SteerDecision::EmitPartial { full, .. } if full == "Dessine une maison"));
+    }
+
+    #[test]
+    fn chinese_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("停止。", SteerSignal::Stop),
+            ("停下来！", SteerSignal::Stop),
+            ("等一下", SteerSignal::Hold),
+            ("等一下，不是这个", SteerSignal::Hold),
+            ("然后打开微信", SteerSignal::AppendDependency),
+            ("等它加载的时候打开终端", SteerSignal::ParallelPrep),
+            ("嗯", SteerSignal::PrepareSession),
+            ("打开", SteerSignal::PrepareSession),
+            ("打开计算器。", SteerSignal::DirectLocal),
+            ("往下滑。", SteerSignal::DirectLocal),
+            // "... 里的隐私" may follow.
+            ("打开设置。", SteerSignal::Speech),
+            ("画一个红屋顶的房子", SteerSignal::Speech),
+            ("停止播放音乐", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+    }
+
+    #[test]
+    fn bengali_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("থামো।", SteerSignal::Stop),
+            ("থামো, থামো!", SteerSignal::Stop),
+            ("সব থামাও", SteerSignal::Stop),
+            ("বাতিল করো", SteerSignal::Stop),
+            ("দাঁড়াও", SteerSignal::Hold),
+            ("দাঁড়াও, ওটা না", SteerSignal::Hold),
+            ("আর তারপর খোলো হোয়াটসঅ্যাপ", SteerSignal::AppendDependency),
+            ("ওটা লোড হওয়ার সময় খোলো স্পটিফাই", SteerSignal::ParallelPrep),
+            ("খোলো", SteerSignal::PrepareSession),
+            ("খোলো ক্যালকুলেটর।", SteerSignal::DirectLocal),
+            ("স্ক্রল করো নিচে।", SteerSignal::DirectLocal),
+            // "... ব্রাউজারের" may follow.
+            ("খোলো সেটিংস।", SteerSignal::Speech),
+            ("আমার জন্য একটা ঘর আঁকো", SteerSignal::Speech),
+            ("সংগীত থামাও", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+    }
+
+    #[test]
+    fn explicit_queue_waits_for_the_final_phrase() {
+        let mut s = IncrementalWordSteerer::new(3);
+        let phrase = "After that, open Maps ";
+        assert_eq!(s.on_partial_adaptive(phrase, true).0, SteerDecision::None);
+        assert!(matches!(s.on_final(phrase), SteerDecision::Finalize { .. }));
     }
 
     #[test]

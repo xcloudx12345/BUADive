@@ -5,13 +5,14 @@ mod settings;
 mod shell;
 mod timeline;
 mod welcome;
+use crate::i18n::{self, tr};
 use buadive_agent::{
     run_sandbox_deterministic_tests, run_test_case, AgentHarness, LiveStatus, TestCaseResult,
     TestMode,
 };
 use buadive_core::{
     AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
-    SteerEvent, SteeringHub, TraceEventKind,
+    SteerEvent, SteeringHub, TraceEventKind, UiLanguage,
 };
 use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
@@ -55,6 +56,26 @@ static ICON_NEXT: Icon = Icon {
     view: 16.,
     body: r#"<path d="m6.5 4 4 4-4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+static ICON_CHEVRON_DOWN: Icon = Icon {
+    name: "dive-chevron-down",
+    view: 16.,
+    body: r#"<path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+static ICON_THOUGHT: Icon = Icon {
+    name: "dive-thought",
+    view: 16.,
+    body: r#"<path d="M8 3.4a2 2 0 0 0-2 1.9 2 2 0 0 0-1.5 3.1 2 2 0 0 0 1.3 3.2 2 2 0 0 0 2.2 1.4V3.4Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M8 3.4a2 2 0 0 1 2 1.9 2 2 0 0 1 1.5 3.1 2 2 0 0 1-1.3 3.2 2 2 0 0 1-2.2 1.4V3.4Z" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" fill="none"/><path d="M5.6 6.2h1.3M9.1 6.2h1.3M5.2 9.1h1.6M9.2 9.1h1.6M8 13v.9" stroke="currentColor" stroke-width="1.0" stroke-linecap="round"/>"#,
+};
+static ICON_CHECK_CIRCLE: Icon = Icon {
+    name: "dive-check-circle",
+    view: 16.,
+    body: r#"<circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="m5.2 8.2 1.9 1.9 3.7-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+static ICON_TOOL: Icon = Icon {
+    name: "dive-tool",
+    view: 16.,
+    body: r#"<path d="M10.4 2.6a3 3 0 0 0-3.3 4L2.7 11a1.25 1.25 0 1 0 1.8 1.8l4.4-4.4a3 3 0 0 0 4-3.3L11 7.1 9.4 7 9.3 5.4l1.1-2.8Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>"#,
+};
 static ICON_TERMINAL: Icon = Icon {
     name: "dive-terminal",
     view: 16.,
@@ -91,19 +112,16 @@ static ICON_STOP: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="4" y="4" width="8" height="8" rx="1.6" fill="currentColor"/>"#,
 };
-#[cfg(not(target_os = "macos"))]
 static ICON_WIN_MIN: Icon = Icon {
     name: "buadive-win-min",
     view: 16.0,
     body: r#"<path d="M3.5 8.5H12.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
-#[cfg(not(target_os = "macos"))]
 static ICON_WIN_MAX: Icon = Icon {
     name: "buadive-win-max",
     view: 16.0,
     body: r#"<rect x="4" y="4" width="8" height="8" rx="1.2" stroke="currentColor" stroke-width="1.2" fill="none"/>"#,
 };
-#[cfg(not(target_os = "macos"))]
 static ICON_WIN_CLOSE: Icon = Icon {
     name: "buadive-win-close",
     view: 16.0,
@@ -111,12 +129,7 @@ static ICON_WIN_CLOSE: Icon = Icon {
 };
 
 const FEEDBACK_FORM_URL: &str = "https://forms.gle/5bHhbgA2NSRwJCUM9";
-const APP_SHORT_VERSION: &str = concat!(
-    "v",
-    env!("CARGO_PKG_VERSION_MAJOR"),
-    ".",
-    env!("CARGO_PKG_VERSION_MINOR")
-);
+const APP_SHORT_VERSION: &str = "v6.0";
 
 static ICON_FEEDBACK: Icon = Icon {
     name: "buadive-feedback",
@@ -144,6 +157,7 @@ fn text_dim() -> Color { Color::srgb(0xA3B6CB) }
 fn accent() -> Color { Color::srgb(0x98DAFF) }
 fn success_color() -> Color { Color::srgb(0x80E6C1) }
 fn warning_color() -> Color { Color::srgb(0xFFB99F) }
+fn timing_color() -> Color { Color::srgb(0x6E6E77) }
 
 fn run_color(success: Option<bool>) -> Color {
     match success {
@@ -242,6 +256,7 @@ pub struct CompanionState {
     custom_test_edit: TextEdit,
     model_edit: TextEdit,
     hotkey_edit: TextEdit,
+    mic_recorder: rune_kit::ShortcutRecorderState,
     openai_key_edit: TextEdit,
     openai_url_edit: TextEdit,
     anthropic_key_edit: TextEdit,
@@ -256,6 +271,7 @@ pub struct CompanionState {
     hotkey_error: Option<String>,
     byok_testing: bool,
     byok_test_status: Option<(bool, String)>,
+    trace_engine: providers::trace_engine::TraceEngineState,
     network_checking: bool,
     network_summary: Option<String>,
     preview_startup: Option<ProviderKind>,
@@ -264,12 +280,15 @@ pub struct CompanionState {
     speech_model: SpeechModel,
     speech_installed: bool,
 
-    live_word_steer: bool,
     text_steerer: IncrementalWordSteerer,
     text_session: u64,
     selected_run_id: Option<String>,
     fresh_session: bool,
     details: bool,
+    open_trace: Option<String>,
+    chat_thumb_h: rune::Live<f32>,
+    chat_thumb_y: rune::Live<[f32; 2]>,
+    chat_far: bool,
     settings_page: usize,
     #[cfg(target_os = "macos")]
     permissions: settings::permissions::Permissions,
@@ -297,6 +316,8 @@ pub struct CompanionState {
     reflex_error: Option<String>,
     ultra_fast_installing: Option<crate::install::DownloadProgress>,
     ultra_fast_error: Option<String>,
+    vision_update_dismissed: bool,
+    preview_vision_update: bool,
     setup_page: Option<usize>,
     intro_seconds: f32,
     toast: Option<String>,
@@ -325,6 +346,7 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
+            mic_recorder: rune_kit::ShortcutRecorderState::new(cfg.hotkeys.toggle_notch.parse().ok()),
             openai_key_edit: TextEdit::new(&cfg.api().openai_api_key),
             openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
             anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
@@ -338,16 +360,20 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
+            trace_engine: Default::default(),
             network_checking: false,
             network_summary: None,
             preview_startup: None,
             active_lens_label: None,
             speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
             speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
-            live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
+            open_trace: None,
+            chat_thumb_h: rune::Live::new(0.0),
+            chat_thumb_y: rune::Live::new([0.0, 0.0]),
+            chat_far: false,
             settings_page: 0,
             #[cfg(target_os = "macos")]
             permissions: settings::permissions::Permissions::check(),
@@ -377,6 +403,8 @@ impl CompanionState {
             reflex_error: None,
             ultra_fast_installing: None,
             ultra_fast_error: None,
+            vision_update_dismissed: false,
+            preview_vision_update: false,
             setup_page: (!welcome_marker().is_file()).then_some(0),
             intro_seconds: 0.,
             selected_run_id: None,
@@ -476,6 +504,7 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
+            mic_recorder: rune_kit::ShortcutRecorderState::new(cfg.hotkeys.toggle_notch.parse().ok()),
             openai_key_edit: TextEdit::new(""),
             openai_url_edit: TextEdit::new(""),
             anthropic_key_edit: TextEdit::new(""),
@@ -489,16 +518,20 @@ impl CompanionState {
             hotkey_error: None,
             byok_testing: false,
             byok_test_status: None,
+            trace_engine: Default::default(),
             network_checking: false,
             network_summary: Some("Online · 24 ms".into()),
             preview_startup: None,
             active_lens_label: None,
             speech_model: SpeechModel::Cohere2Nano,
             speech_installed: true,
-            live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
+            open_trace: None,
+            chat_thumb_h: rune::Live::new(0.0),
+            chat_thumb_y: rune::Live::new([0.0, 0.0]),
+            chat_far: false,
             settings_page: 0,
             #[cfg(target_os = "macos")]
             permissions: settings::permissions::Permissions::preview(true),
@@ -526,6 +559,8 @@ impl CompanionState {
             reflex_error: None,
             ultra_fast_installing: None,
             ultra_fast_error: None,
+            vision_update_dismissed: false,
+            preview_vision_update: false,
             setup_page: None,
             intro_seconds: 3.,
             selected_run_id: Some(rid.clone()),
@@ -570,7 +605,7 @@ impl CompanionState {
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
                     protocol: "acp-stdio (warm)".into(),
-                    login_command: "agy acp --login".into(),
+                    login_command: "agy login".into(),
                     supports_effort: true,
                     effort_levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
                     supports_vision: true,
@@ -682,15 +717,29 @@ impl CompanionState {
         }
     }
 
+    fn lang(&self) -> UiLanguage {
+        self.cfg_snapshot.ui_language
+    }
+
+    fn set_ui_language(&mut self, lang: UiLanguage) {
+        if self.cfg_snapshot.ui_language == lang {
+            return;
+        }
+        self.cfg_snapshot.ui_language = lang;
+        self.commit_config(true);
+        crate::notch::wake();
+    }
+
     fn sync_from_live(&mut self) {
         let Some(ref deps) = self.deps else { return };
+        let lang = self.lang();
         let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
         self.voice_ui = deps.companion_voice();
         self.runs = deps.harness.traces.runs();
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
-                "selected region".to_string()
+                tr(lang, "selected region").to_string()
             } else {
                 truncate(&sel.window_title, 28)
             };
@@ -707,9 +756,10 @@ impl CompanionState {
     }
 
     fn copy_text(&mut self, payload: &str, label: &str) {
+        let lang = self.lang();
         match write_clipboard(payload) {
-            Ok(_) => self.toast = Some(format!("Copied {} to clipboard", label)),
-            Err(e) => self.toast = Some(format!("Clipboard error: {}", e)),
+            Ok(_) => self.toast = Some(i18n::copied_to_clipboard(lang, label)),
+            Err(e) => self.toast = Some(i18n::clipboard_error(lang, e)),
         }
     }
 
@@ -719,7 +769,7 @@ impl CompanionState {
             self.text_session = buadive_voice::next_session();
             return;
         }
-        if !self.live_word_steer { return; }
+        if !self.cfg_snapshot.live_word_steer { return; }
         if let SteerDecision::EmitPartial { full, delta, word_count, .. } =
             self.text_steerer.on_partial(&self.goal_edit.text, true)
         {
@@ -752,7 +802,7 @@ impl CompanionState {
     fn finish_setup(&mut self, settings: bool) {
         let path = welcome_marker();
         if let Err(err) = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(path, "1")) {
-            self.toast = Some(format!("Could not remember setup: {err}"));
+            self.toast = Some(i18n::could_not_remember_setup(self.lang(), err));
         }
         self.setup_page = None;
         self.tab = if settings { ActiveTab::Models } else { ActiveTab::Timeline };
@@ -762,12 +812,13 @@ impl CompanionState {
     fn connect_provider(&mut self, kind: ProviderKind, installed: bool, logout: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.connecting.is_some() || deps.harness.status().running { return; }
+        let lang = self.lang();
         if logout && self.signout_confirm.as_ref() != Some(&kind) {
             self.signout_confirm = Some(kind.clone());
             self.connection_note = Some(if self.cfg_snapshot.account(&kind).is_none() {
-                format!("Sign out of the shared {} account? This affects other apps using it.", kind.short_name())
+                i18n::sign_out_shared_account(lang, kind.short_name())
             } else {
-                format!("Sign out of this {} account?", kind.short_name())
+                i18n::sign_out_this_account(lang, kind.short_name())
             });
             return;
         }
@@ -775,8 +826,10 @@ impl CompanionState {
         self.logging_out = logout;
         self.discovery_version += 1;
         self.discovering_providers = false;
-        self.connection_note = if kind == ProviderKind::Pi {
-            Some("Use /login or /logout in Pi, then close the terminal.".into())
+        self.connection_note = if kind == ProviderKind::OpenCode && !logout {
+            Some(tr(lang, "Choose a provider in the OpenCode terminal. For local models, skip sign-in, configure OpenCode and refresh models here.").into())
+        } else if kind == ProviderKind::Pi {
+            Some(tr(lang, "Use /login or /logout in Pi, then close the terminal.").into())
         } else { None };
         let id = self.cfg_snapshot.account_id(&kind);
         let engine = deps.harness.providers.for_account(id);
@@ -818,7 +871,7 @@ impl CompanionState {
             let result = crate::updates::check().await;
             handle.update(move |s, _| {
                 s.checking = false;
-                s.update_status = result.unwrap_or_else(|e| format!("Check failed · {e}"));
+                s.update_status = result.unwrap_or_else(|e| i18n::check_updates_failed(s.lang(), e));
             });
         });
     }
@@ -845,11 +898,12 @@ impl CompanionState {
         self.speech_installed = path.is_some();
         if let Some(path) = path {
             self.cfg_snapshot.voice.stt_model_path = path;
-            self.activate_speech_model("active");
+            self.activate_speech_model(false);
         }
     }
 
-    fn activate_speech_model(&mut self, status: &str) {
+    fn activate_speech_model(&mut self, installed_now: bool) {
+        let lang = self.lang();
         let label = self.speech_model.label();
         self.cfg_snapshot.voice.enabled = true;
         self.speech_installed = true;
@@ -857,9 +911,9 @@ impl CompanionState {
         if let Some(d) = &self.deps {
             d.voice.reload(self.cfg_snapshot.voice.clone());
             self.voice_ui.last_error = None;
-            self.voice_ui.backend_label = format!("Loading {label}…");
+            self.voice_ui.backend_label = i18n::loading_speech_model(lang, label);
         }
-        self.toast = Some(format!("{label} {status}"));
+        self.toast = Some(i18n::speech_model_status(lang, label, installed_now));
     }
 
     fn install_voice(&mut self) {
@@ -909,11 +963,11 @@ impl CompanionState {
                 match result {
                     Ok((Some(dir), _)) => {
                         crate::install::configure(&mut s.cfg_snapshot.voice, &dir, model);
-                        s.activate_speech_model("installed and active");
+                        s.activate_speech_model(true);
                     }
                     Ok((None, Some(model_path))) => {
                         s.cfg_snapshot.voice.stt_model_path = model_path.to_string_lossy().into_owned();
-                        s.activate_speech_model("installed and active");
+                        s.activate_speech_model(true);
                     }
                     Ok((None, None)) => {}
                     Err(e) => s.setup_error = Some(format!("{e:#}")),
@@ -966,7 +1020,7 @@ impl CompanionState {
                     Ok(_) => {
                         s.cfg_snapshot.local_reflex_enabled = true;
                         s.commit_config(true);
-                        s.toast = Some("Dive Reflex 0.6B installed and warm".into());
+                        s.toast = Some(tr(s.lang(), "Dive Reflex 0.6B installed and warm").into());
                     }
                     Err(e) => {
                         s.reflex_error = Some(format!("{e:#}"));
@@ -1017,13 +1071,21 @@ impl CompanionState {
         });
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn read_replies(&mut self, enabled: bool) {
         use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
         let mode = if enabled { Conversational } else { Silent };
         self.cfg_snapshot.voice.feedback_mode = mode;
         if let Some(deps) = &self.deps {
             deps.voice.speech_guard().set_mode(mode);
+            #[cfg(target_os = "macos")]
+            if enabled {
+                crate::tts::warm_action_voice(
+                    &deps.runtime,
+                    &deps.voice,
+                    self.cfg_snapshot.voice.always_listening,
+                );
+            }
         }
         self.commit_config(true);
     }
@@ -1068,7 +1130,7 @@ impl CompanionState {
                     Ok(_) => {
                         s.cfg_snapshot.onejev_enabled = true;
                         s.commit_config(true);
-                        s.toast = Some("OneJev-0.8B installed and active (Vision + Text)".into());
+                        s.toast = Some(tr(s.lang(), "OneJev-0.8B installed and active (Vision + Text)").into());
                     }
                     Err(e) => {
                         s.onejev_error = Some(format!("{e:#}"));
@@ -1110,7 +1172,7 @@ impl CompanionState {
         self.recording_hotkey = !self.recording_hotkey;
         self.hotkey_error = None;
         if self.recording_hotkey {
-            self.toast = Some("Press your new shortcut combination (Esc to cancel)".into());
+            self.toast = Some(tr(self.lang(), "Press your new shortcut combination (Esc to cancel)").into());
         }
     }
 
@@ -1118,7 +1180,14 @@ impl CompanionState {
         let typed = self.hotkey_edit.text.trim()
             .replace('⌘', "Cmd+").replace('⌥', "Alt+")
             .replace('⇧', "Shift+").replace('⌃', "Ctrl+");
-        let chord = typed.split('+').map(str::trim).collect::<Vec<_>>().join("+");
+        let chord = typed.split('+').map(str::trim).filter(|part| !part.is_empty())
+            .map(|part| match part.to_ascii_lowercase().as_str() {
+                "command" | "cmd" => "Cmd",
+                "option" | "opt" | "alt" => "Alt",
+                "control" | "ctrl" => "Ctrl",
+                "shift" => "Shift",
+                _ => part,
+            }).collect::<Vec<_>>().join("+");
         self.apply_recorded_hotkey(chord);
     }
 
@@ -1135,11 +1204,14 @@ impl CompanionState {
         }
         self.cfg_snapshot.hotkeys.toggle_notch = chord.clone();
         self.hotkey_edit = TextEdit::new(&chord);
+        self.mic_recorder = rune_kit::ShortcutRecorderState::new(chord.parse().ok());
         self.commit_config(true);
-        if self.toast.as_deref().is_some_and(|message| message.starts_with("Save error:")) {
+        if self.toast.as_deref().is_some_and(|message| {
+            message.starts_with("Save error:") || message.starts_with("保存失败：")
+        }) {
             return;
         }
-        self.toast = Some(format!("Shortcut updated · {}", chord));
+        self.toast = Some(i18n::shortcut_updated(self.lang(), &chord));
     }
 
     fn select_effort(&mut self, effort: ReasoningEffort) {
@@ -1196,19 +1268,17 @@ impl CompanionState {
             self.voice_ui = deps.companion_voice();
         }
         self.commit_config(true);
-        self.toast = Some(format!(
-            "Microphone · {}",
-            device.as_deref().unwrap_or("System default")
-        ));
+        self.toast = Some(i18n::microphone_selected(self.lang(), device.as_deref()));
     }
 
     fn refresh_microphones(&mut self) {
         self.input_devices = list_input_devices();
-        self.toast = Some(format!("Found {} microphone(s)", self.input_devices.len()));
+        self.toast = Some(i18n::found_microphones(self.lang(), self.input_devices.len()));
     }
 
     fn stop_active(&mut self) {
         if let Some(ref deps) = self.deps {
+            let lang = self.lang();
             let _ = buadive_cursor::emergency_release_all_inputs();
             deps.harness.lens.clear();
             deps.hub.request_cancel();
@@ -1216,25 +1286,29 @@ impl CompanionState {
             deps.voice.stop_listening();
             self.voice_ui = deps.companion_voice();
             crate::notch::wake();
-            self.toast = Some(if self.cfg_snapshot.voice.wake_on_hey_dive {
-                "Stopped · Back in wake standby"
-            } else {
-                "Stopped · Microphone muted"
-            }.into());
+            self.toast = Some(tr(
+                lang,
+                if self.cfg_snapshot.voice.wake_on_hey_dive {
+                    "Stopped · Back in wake standby"
+                } else {
+                    "Stopped · Microphone muted"
+                },
+            ).into());
         }
     }
 
     fn clear_memory(&mut self) {
+        let lang = self.lang();
         let store = buadive_core::MemoryStore::new_default();
         match store.clear_all() {
             Ok(_) => {
                 if let Some(ref deps) = self.deps {
                     deps.new_session_signal.store(true, Ordering::SeqCst);
                 }
-                self.toast = Some("Cleared saved memory, scratchpad, session log, and recent tabs".into());
+                self.toast = Some(tr(lang, "Cleared saved memory, scratchpad, session log, and recent tabs").into());
             }
             Err(e) => {
-                self.toast = Some(format!("Could not clear memory: {e:#}"));
+                self.toast = Some(i18n::could_not_clear_memory(lang, format_args!("{e:#}")));
             }
         }
     }
@@ -1244,7 +1318,7 @@ impl CompanionState {
             deps.harness.lens.clear();
         }
         self.active_lens_label = None;
-        self.toast = Some("Cleared Dive Lens selection".into());
+        self.toast = Some(tr(self.lang(), "Cleared Dive Lens selection").into());
     }
 
     fn check_network_now(&mut self) {
@@ -1260,18 +1334,19 @@ impl CompanionState {
         rt.spawn(async move {
             let snap = deps.harness.refresh_network_status(&cfg, true).await;
             crate::notch::wake();
-            let summary = match &snap.status {
-                buadive_core::NetworkStatus::Healthy { rtt_ms } => format!("Online · {} ms", rtt_ms),
-                buadive_core::NetworkStatus::Degraded { rtt_ms, loss_pct, .. } => {
-                    format!("Slow network · {} ms ({}% loss)", rtt_ms, loss_pct)
-                }
-                buadive_core::NetworkStatus::Offline { .. } => {
-                    "Offline · no internet reachability".into()
-                }
-                buadive_core::NetworkStatus::Unknown => "Not checked".into(),
-            };
-            let toast = snap.user_prompt().unwrap_or_else(|| format!("Internet healthy ({})", summary));
             handle.update(move |s, _| {
+                let lang = s.lang();
+                let summary = match &snap.status {
+                    buadive_core::NetworkStatus::Healthy { rtt_ms } => i18n::network_online(lang, *rtt_ms),
+                    buadive_core::NetworkStatus::Degraded { rtt_ms, loss_pct, .. } => {
+                        i18n::network_degraded(lang, *rtt_ms, *loss_pct)
+                    }
+                    buadive_core::NetworkStatus::Offline { .. } => {
+                        tr(lang, "Offline · no internet reachability").into()
+                    }
+                    buadive_core::NetworkStatus::Unknown => tr(lang, "Not checked").into(),
+                };
+                let toast = snap.user_prompt().unwrap_or_else(|| i18n::network_healthy_toast(lang, &summary));
                 s.network_checking = false;
                 s.network_summary = Some(summary);
                 s.toast = Some(toast);
@@ -1283,6 +1358,8 @@ impl CompanionState {
     /// Hides the window to the tray when that setting is on. Returns `false` when the window
     /// should close as usual, including when there is no tray icon to bring it back.
     fn hide_to_tray(&self, tray_ready: bool) -> bool {
+        // Both ways to close the window come here, and a hidden window may not rebuild its view.
+        self.trace_engine.cancel();
         let Some(app) = &self.app_handle else { return false };
         if !self.cfg_snapshot.close_to_tray || !tray_ready {
             return false;
@@ -1325,7 +1402,7 @@ impl CompanionState {
         if save_to_disk && self.deps.is_some() {
             match self.cfg_snapshot.save() {
                 Ok(_) => self.toast = None,
-                Err(e) => self.toast = Some(format!("Save error: {}", e)),
+                Err(e) => self.toast = Some(i18n::save_error(self.lang(), e)),
             }
         }
     }
@@ -1337,7 +1414,7 @@ impl CompanionState {
         let version = self.discovery_version;
         self.discovering_providers = true;
         if live {
-            self.toast = Some("Looking for installed providers…".into());
+            self.toast = Some(tr(self.lang(), "Looking for installed providers…").into());
         }
         let last = self.providers.clone();
         deps.runtime.spawn(async move {
@@ -1348,7 +1425,7 @@ impl CompanionState {
                 s.connection_note = None;
                 s.discovering_providers = false;
                 if live {
-                    s.toast = Some("Discovered live subscription models".into());
+                    s.toast = Some(tr(s.lang(), "Discovered live subscription models").into());
                 }
             });
         });
@@ -1429,21 +1506,76 @@ impl CompanionState {
     }
 }
 
-// Use the bundled variable face for both slots, including kit labels and trace values.
-const FONTS: &[&[u8]] = &[rune_theme_opencode::FONTS[0]];
+// Use the bundled Inter variable face plus one system CJK fallback font (when installed)
+// so Simplified Chinese glyphs render natively on macOS, Windows, and Linux with zero binary
+// bloat and without changing Latin/English typography (which resolves directly from Inter).
+fn load_system_cjk_font() -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    let candidates: &[&str] = &[
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/STHeiti Light.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    ];
+    #[cfg(windows)]
+    let candidates: &[&str] = &[
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+    ];
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let candidates: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+        "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn companion_fonts() -> &'static [&'static [u8]] {
+    static LOADED: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| {
+        let mut list: Vec<&'static [u8]> = vec![rune_theme_opencode::FONTS[0]];
+        if let Some(bytes) = load_system_cjk_font() {
+            list.push(Box::leak(bytes.into_boxed_slice()));
+        }
+        Box::leak(list.into_boxed_slice())
+    })
+}
 const FAMILIES: (&str, &str) = ("Inter", "Inter");
 
 fn inter_style(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight).tracking(-0.06 * size)
+    // Lighter text across the whole UI.
+    TextStyle::new(size, (weight - 100.).max(350.)).tracking(-0.06 * size)
 }
 
-fn companion_kit() -> Kit {
+fn ui_style(lang: UiLanguage, size: f32, weight: f32) -> TextStyle {
+    match lang {
+        UiLanguage::English => inter_style(size, weight),
+        UiLanguage::ChineseSimplified => TextStyle::new(size, (weight - 100.).max(350.)),
+    }
+}
+
+fn companion_kit(lang: UiLanguage) -> Kit {
     let mut k = rune_theme_opencode::kit(true).clone();
     let ty = &mut k.ty;
     for style in [&mut ty.ui, &mut ty.ui_medium, &mut ty.ui_compact, &mut ty.small,
         &mut ty.small_medium, &mut ty.body, &mut ty.body_medium, &mut ty.text_small,
         &mut ty.text_small_medium, &mut ty.text_xsmall, &mut ty.text_xsmall_medium, &mut ty.mono] {
-        *style = inter_style(style.size, style.weight).lh(style.line_height);
+        *style = ui_style(lang, style.size, style.weight).lh(style.line_height);
     }
     k.c.page = bg_void();
     k.c.bg_base = bg_surface();
@@ -1476,7 +1608,8 @@ fn welcome_marker() -> std::path::PathBuf {
 }
 
 pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
-    let k = companion_kit();
+    s.cancel_hidden_trace_engine();
+    let k = companion_kit(s.lang());
 
     let layout = layout::Layout::new(cx.window_size());
     let glass = (cx.window_backdrop().is_active() || cfg!(target_os = "macos"))
@@ -1503,8 +1636,11 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     if let Some(banner) = welcome::speech_model_banner(s, &k) {
         content = content.child(banner);
     }
+    if let Some(banner) = welcome::vision_model_update_banner(s, &k) {
+        content = content.child(banner);
+    }
     // Keep the notification out of layout and above a docked command bar.
-    let mut notice = s.cli_starting().then(|| welcome::startup_notice(&s.cfg_snapshot.provider, cx.window_size()));
+    let mut notice = s.cli_starting().then(|| welcome::startup_notice(s.lang(), &s.cfg_snapshot.provider, cx.window_size()));
     content = content.child(match s.tab {
         ActiveTab::Timeline => {
             let input = timeline::composer(s, &k, layout.stack);
@@ -1519,6 +1655,9 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
         ActiveTab::Models => settings::model::build_models_pane(s, &k, layout.stack),
         ActiveTab::Tests => settings::tests::build_tests_pane(s, &k),
     }).children(notice);
+    if let Some(banner) = toast_banner(s, layout.compact) {
+        content = content.child(banner);
+    }
     if layout.compact {
         root.child(content)
     } else {
@@ -1527,10 +1666,18 @@ pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
     }
 }
 
+fn style_for_text(label: &str, size: f32, weight: f32) -> TextStyle {
+    if label.chars().any(|c| c >= '\u{2E80}') {
+        TextStyle::new(size, (weight - 100.).max(350.))
+    } else {
+        inter_style(size, weight)
+    }
+}
+
 fn section_card(title: &str, content: El) -> El {
     col().w_full().gap(14.).px(20.).py(18.).radius(19.)
         .fill(bg_surface().alpha(0.83)).border(1., text_primary().alpha(0.13))
-        .child(text(title.to_owned()).font(inter_style(16., 570.).lh(22.)).color(text_primary()))
+        .child(text(title.to_owned()).font(style_for_text(title, 16., 570.).lh(22.)).color(text_primary()))
         .child(content)
 }
 
@@ -1548,17 +1695,17 @@ fn transfer_status(p: crate::install::DownloadProgress) -> El {
 }
 
 fn field_label(label: &str) -> El {
-    text(label.to_owned()).font(inter_style(13., 460.).lh(18.)).color(text_muted()).wrap()
+    text(label.to_owned()).font(style_for_text(label, 13., 460.).lh(18.)).color(text_muted()).wrap()
 }
 
 fn pill_badge(label: &str, color: Color) -> El {
     row().px(9.).py(4.).radius(12.).fill(color.alpha(0.12))
-        .child(text(label.to_owned()).font(inter_style(12., 510.).lh(15.)).color(color))
+        .child(text(label.to_owned()).font(style_for_text(label, 12., 510.).lh(15.)).color(color))
 }
 
 fn code_block(content: &str, color: Color) -> El {
     el().w_full().px(14.).py(11.).radius(8.).fill(bg_code())
-        .child(text(content.to_owned()).font(inter_style(13., 420.).lh(19.)).color(color).wrap())
+        .child(text(content.to_owned()).font(style_for_text(content, 13., 420.).lh(19.)).color(color).wrap())
 }
 
 fn toggle_row(
@@ -1572,11 +1719,11 @@ fn toggle_row(
     row().w_full().py(6.).items_center().justify_between().gap(18.)
         .child(col().grow(1.).shrink().min_w(0.).gap(4.)
             .child(text(title.to_owned()).w_full().wrap()
-                .font(inter_style(14., 510.).lh(19.)).color(text_primary()))
+                .font(style_for_text(title, 14., 510.).lh(19.)).color(text_primary()))
             .child(text(subtitle.to_owned()).w_full().wrap()
-                .font(inter_style(12.5, 420.).lh(18.)).color(text_dim())))
+                .font(style_for_text(subtitle, 12.5, 420.).lh(18.)).color(text_dim())))
         .child(Switch::new(checked).key(key).label(title).hide_label()
-            .track_on_color(Color::srgb(0x96969E)).on_toggle(on_toggle).build(k))
+            .track_on_color(Color::srgb(0x0A84FF)).on_toggle(on_toggle).build(k))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1587,8 +1734,71 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn short_model(m: &str) -> String {
-    m.replace("gemini-4-", "").replace("gemini-", "")
+/// Display name for a model id, as shown in the model picker (e.g. `GPT-6-Luna`).
+fn sidebar_model_name(s: &CompanionState, model_id: &str) -> String {
+    if model_id == s.cfg_snapshot.model && !s.cfg_snapshot.provider.is_byok() {
+        let listed = s.providers.iter()
+            .filter(|p| p.kind == s.cfg_snapshot.provider)
+            .flat_map(|p| p.models.iter())
+            .find(|m| m.id == model_id)
+            .map(|m| m.name.clone())
+            .or_else(|| fallback_models(&s.cfg_snapshot.provider).into_iter()
+                .find(|m| m.id == model_id).map(|m| m.name));
+        if let Some(name) = listed { return name; }
+    }
+    let listed = s.providers.iter()
+        .flat_map(|p| p.models.iter())
+        .find(|m| m.id == model_id)
+        .map(|m| m.name.clone())
+        .or_else(|| ProviderKind::all().iter()
+            .flat_map(fallback_models)
+            .find(|m| m.id == model_id)
+            .map(|m| m.name));
+    listed.unwrap_or_else(|| {
+        if model_id == s.cfg_snapshot.model {
+            s.cfg_snapshot.model_display_name()
+        } else {
+            model_id.to_string()
+        }
+    })
+}
+
+fn sidebar_model_effort_label(s: &CompanionState) -> String {
+    let name = sidebar_model_name(s, &s.cfg_snapshot.model);
+    if s.cfg_snapshot.model.contains("orchestrator") || s.cfg_snapshot.provider.is_byok() {
+        name
+    } else {
+        format!("{} · {}", name, i18n::effort_label(s.lang(), s.cfg_snapshot.reasoning_effort))
+    }
+}
+
+/// Top popup banner for short notices (toasts).
+fn toast_banner(s: &CompanionState, compact: bool) -> Option<El> {
+    let message = s.toast.as_ref()?;
+    let lang = s.lang();
+    Some(
+        row()
+            .pin(Some(0.), Some(if compact { 88. } else { 8. }), Some(0.), None)
+            .justify_center()
+            .child(
+                row()
+                    .key("toast-banner")
+                    .role("status")
+                    .label(message.clone())
+                    .px(16.)
+                    .py(10.)
+                    .radius(12.)
+                    .fill(bg_elevated())
+                    .border(1., border_strong())
+                    .shadow(5., 18., bg_void().alpha(0.45))
+                    .child(
+                        text(message.clone())
+                            .font(ui_style(lang, 13., 460.))
+                            .color(text_primary())
+                            .truncate(),
+                    ),
+            ),
+    )
 }
 
 /// Captures a live key chord when interactive shortcut recording is active.
@@ -1602,10 +1812,11 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
         s.recording_hotkey = false;
         return false;
     }
+    let lang = s.lang();
     if ev.key == Key::Escape {
         s.recording_hotkey = false;
         s.hotkey_error = None;
-        s.toast = Some("Shortcut recording cancelled".into());
+        s.toast = Some(tr(lang, "Shortcut recording cancelled").into());
         return true;
     }
     if matches!(ev.key, Key::Modifier { .. }) {
@@ -1624,12 +1835,12 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
     };
 
     let Some(key_name) = key_part else {
-        s.hotkey_error = Some(if cfg!(target_os = "macos") {
+        s.hotkey_error = Some(tr(lang, if cfg!(target_os = "macos") {
             s.recording_hotkey = false;
             "Couldn’t capture this key. Type the shortcut below, for example Cmd+Shift+K."
         } else {
             "Use Ctrl, Alt, or Shift + Space, letter, digit, or F1–F11"
-        }.into());
+        }).into());
         return true;
     };
 
@@ -1648,11 +1859,11 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
         parts.push("Shift".to_string());
     }
     if parts.is_empty() {
-        s.hotkey_error = Some(if cfg!(target_os = "macos") {
+        s.hotkey_error = Some(tr(lang, if cfg!(target_os = "macos") {
             "Hold Cmd, Ctrl, Option or Shift with the key"
         } else {
             "Hold Ctrl, Alt or Shift with the key"
-        }.into());
+        }).into());
         return true;
     }
     parts.push(key_name);
@@ -1660,9 +1871,6 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
     s.apply_recorded_hotkey(chord);
     true
 }
-
-/// Where the app lives while its window is closed.
-const TRAY: &str = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
 
 /// Handles closes that come from the system, such as Alt+F4, Cmd+W or the taskbar's Close window.
 fn handle_close_request(s: &mut CompanionState, _tx: &mut Tx) -> CloseResponse {
@@ -1710,7 +1918,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
     // from `App::run()`, which would skip `updates::finish()`, hotkey cleanup, and instance release.
     rune::orderly_exit();
     let spec = AppSpec::<CompanionState> {
-        fonts: FONTS,
+        fonts: companion_fonts(),
         families: FAMILIES,
         ..AppSpec::new(
             "BUA Dive",
@@ -1720,9 +1928,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
         )
     };
 
-    let titlebar = Titlebar::new(34.0).controls(cfg!(target_os = "macos"));
-    #[cfg(target_os = "macos")]
-    let titlebar = titlebar.traffic_lights(10.0, 10.0);
+    let titlebar = Titlebar::new(34.0).controls(false);
 
     let app = App::new(spec)
         .color_scheme(ColorScheme::Dark)
@@ -1776,6 +1982,12 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 loop {
                     updates.update(|s, _| s.check_updates());
                     tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                }
+            });
+            let vision_mig = ready_handle.clone();
+            ready_deps.runtime.spawn(async move {
+                if let Ok(true) = crate::install::migrate_legacy_vision_pack_if_current().await {
+                    vision_mig.update(|_, _| {});
                 }
             });
             // Reconcile external CLI sign-ins as well as browser callbacks after the login terminal exits.
@@ -1853,7 +2065,11 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 let mut voice_state = None;
                 #[cfg(target_os = "linux")]
                 let mut last_meter = (0u8, String::new(), false, false);
-                let mut notch_hidden = pulse_deps.config.read().hide_notch;
+                let notch_visibility = || {
+                    let cfg = pulse_deps.config.read();
+                    (cfg.hide_notch, cfg.speech_only_notch)
+                };
+                let mut notch_hidden = notch_visibility();
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
@@ -1875,9 +2091,12 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);
                     // Voice can change this setting. Without this, the next save here would undo it.
-                    let hidden = pulse_deps.config.read().hide_notch;
+                    let hidden = notch_visibility();
                     if std::mem::replace(&mut notch_hidden, hidden) != hidden {
-                        pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
+                        pulse_handle.update(move |s, _| {
+                            s.cfg_snapshot.hide_notch = hidden.0;
+                            s.cfg_snapshot.speech_only_notch = hidden.1;
+                        });
                     }
                     #[cfg(target_os = "linux")]
                     let needs_pulse = {
@@ -1911,7 +2130,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
 fn preview_runtime(state: CompanionState, size: (f32, f32), scale: f32) -> rune::Runtime<CompanionState> {
     let mut rt = rune::Runtime::new(state, view, size, rune::Env::new(true, scale));
-    for font in FONTS {
+    for font in companion_fonts() {
         rt.add_font(font.to_vec());
     }
     rt.set_font_families(FAMILIES.0, FAMILIES.1);
@@ -1925,6 +2144,26 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
     let mut state = CompanionState::preview_demo();
     state.tab = tab;
     match screen {
+        "paused-tasks" => {
+            let run = state.runs.last_mut().expect("preview run");
+            run.goal = "Open Calculator".into();
+            run.success = None;
+            run.total_ms = None;
+            run.events.clear();
+            run.events.push(buadive_core::TraceEvent::new(
+                0, TraceEventKind::RunStarted, "Run started", "Goal: Open Calculator",
+            ));
+            state.live_status.running = true;
+            state.live_status.goal = run.goal.clone();
+            state.live_status.last_run_id = Some(run.run_id.clone());
+            state.live_status.status_text.clear();
+            state.live_status.thinking_text.clear();
+            state.live_status.tool_text.clear();
+            state.live_status.paused_tasks = vec![
+                buadive_agent::PausedTaskStatus::new("Find a Rust tutorial on YouTube"),
+                buadive_agent::PausedTaskStatus::new("Draft notes in TextEdit"),
+            ];
+        }
         "welcome" => state.setup_page = Some(0),
         "setup" => {state.setup_page = Some(1); state.voice_ui.ready = false; state.voice_ui.listening = false;}
         "ready" => state.setup_page = Some(2),
@@ -2025,12 +2264,16 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.permissions = settings::permissions::Permissions::preview(screen == "permissions");
         }
         "controls" => { state.tab = ActiveTab::Models; state.settings_page = 2; }
-        "byok" => {
+        "byok" | "trace-engine" => {
             state.tab = ActiveTab::Models;
             state.settings_page = 0;
             state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
             state.cfg_snapshot.model = "gpt-5.4-mini".into();
             state.model_edit = TextEdit::new("gpt-5.4-mini");
+            if screen == "trace-engine" {
+                state.live_status.running = false;
+                providers::trace_engine::preview_waiting(&mut state);
+            }
         }
         "voice" | "voice-ready" => {
             state.tab = ActiveTab::Models;
@@ -2179,6 +2422,7 @@ mod tests {
     #[test]
     fn deepinfra_and_opencode_go_are_openai_compatible_presets() {
         for (label, host, path) in [
+            ("1Endpoint", "1endpoint.dev", "/api/v1"),
             ("DeepInfra", "api.deepinfra.com", "/v1/openai"),
             ("OpenCode Go", "opencode.ai", "/inference/go/openai/v1"),
         ] {
@@ -2329,6 +2573,45 @@ mod tests {
     }
 
     #[test]
+    fn paused_tasks_render_with_cancel_buttons_on_the_live_run_only() {
+        for size in [(1140., 720.), (390., 700.)] {
+            let mut state = CompanionState::preview_demo();
+            let run = state.runs.last_mut().unwrap();
+            run.success = None;
+            state.live_status.running = true;
+            state.live_status.last_run_id = Some(run.run_id.clone());
+            state.live_status.paused_tasks = vec![
+                buadive_agent::PausedTaskStatus::new("A long paused task title ".repeat(12)),
+                buadive_agent::PausedTaskStatus::new("An older paused task"),
+            ];
+            let key = format!("cancel-paused-{}", state.live_status.paused_tasks[0].id);
+            let older_key = format!("cancel-paused-{}", state.live_status.paused_tasks[1].id);
+
+            let mut rt = preview_runtime(state, size, 1.);
+            rt.frame(0.);
+            let elements = rt.elements();
+            let bounds = |key: &str| {
+                elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect
+            };
+            let [x, y, w, h] = bounds(&key);
+            assert!(x >= 0. && x + w <= size.0);
+            assert!(y + h <= bounds(&older_key)[1]);
+            assert!(bounds(&older_key)[1] < bounds("composer-frame")[1]);
+
+            rt.update(|s, _| s.live_status.last_run_id = Some("another-run".into()));
+            rt.frame(0.);
+            assert!(rt.find(&key).is_none());
+
+            rt.update(|s, _| {
+                s.live_status.last_run_id = s.runs.last().map(|r| r.run_id.clone());
+                s.live_status.running = false;
+            });
+            rt.frame(0.);
+            assert!(rt.find(&key).is_none());
+        }
+    }
+
+    #[test]
     fn sidebar_spans_the_window_and_leaves_the_caption_buttons_clear() {
         let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
         rt.frame(0.);
@@ -2351,10 +2634,9 @@ mod tests {
             }
             assert!(!draggable(120., 62.));
             for key in ["win-close", "win-min", "win-max"] {
-                assert!(rt.find(key).is_none());
+                assert!(rt.find(key).is_some());
             }
         }
-        #[cfg(not(target_os = "macos"))]
         assert!(bounds("win-close")[0] > 1080.);
         rt.click("new-session-btn");
         assert!(rt.find("home").is_some());
@@ -2363,6 +2645,18 @@ mod tests {
         assert!(rt.find("details").is_some());
         rt.click("details");
         assert!(rt.state.details);
+    }
+
+    #[test]
+    fn typing_spaces_keeps_the_draft_local_by_default() {
+        let mut state = CompanionState::preview_demo();
+        state.goal_edit = TextEdit::new("open the document ");
+        state.handle_goal_changed();
+        assert!(!state.text_steerer.has_started());
+        assert_eq!(state.goal_edit.text, "open the document ");
+        state.cfg_snapshot.live_word_steer = true;
+        state.handle_goal_changed();
+        assert!(state.text_steerer.has_started());
     }
 
     #[test]
@@ -2423,7 +2717,8 @@ mod tests {
     #[test]
     fn typed_shortcut_normalizes_mac_symbols_and_spaces() {
         let mut s = CompanionState::preview_demo();
-        for (typed, expected) in [("⌘⇧K", "Cmd+Shift+K"), (" Ctrl + Alt + Space ", "Ctrl+Alt+Space")] {
+        for (typed, expected) in [("Command + Option + K", "Cmd+Alt+K"),
+            ("\u{2318}+\u{21e7}+K", "Cmd+Shift+K"), ("⌘⇧K", "Cmd+Shift+K"), (" Ctrl + Alt + Space ", "Ctrl+Alt+Space")] {
             s.hotkey_edit = TextEdit::new(typed);
             s.apply_typed_hotkey();
             assert_eq!(s.cfg_snapshot.hotkeys.toggle_notch, expected);
@@ -2510,6 +2805,16 @@ mod tests {
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
         }
+        #[cfg(target_os = "macos")]
+        {
+            use buadive_core::VoiceFeedbackMode::{Conversational, Silent};
+            rt.frame(0.3);
+            rt.click("sw-read-replies");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
+            rt.frame(0.3);
+            rt.click("sw-read-replies");
+            assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Silent);
+        }
     }
 
     #[test]
@@ -2523,13 +2828,13 @@ mod tests {
         // Primary buttons show exact model names + bracketed languages; Moonshine is retired from primary chips.
         for model in SpeechModel::PRIMARY {
             assert!(
-                rt.find(&format!("speech-{}", model.languages())).is_some(),
+                rt.find(&format!("speech-{}", model.file_name())).is_some(),
                 "missing primary chip for {}",
                 model.display_name()
             );
         }
         assert!(
-            rt.find(&format!("speech-{}", SpeechModel::Moonshine.languages())).is_none(),
+            rt.find(&format!("speech-{}", SpeechModel::Moonshine.file_name())).is_none(),
             "Moonshine must be retired out of primary chips into Legacy models dropdown"
         );
         // Selecting Moonshine via the Legacy models dropdown still works cleanly.
@@ -2539,7 +2844,7 @@ mod tests {
         rt.frame(0.1);
         assert_eq!(rt.state.speech_model, SpeechModel::Moonshine);
         // Clicking Cohere switches right back to main.
-        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.languages()));
+        rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
     }
 
@@ -2552,11 +2857,11 @@ mod tests {
             state.settings_page = 1;
             let mut rt = preview_runtime(state, (1140., 1000.), 1.);
             rt.frame(0.);
-            rt.click(&format!("speech-{}", model.languages()));
+            rt.click(&format!("speech-{}", model.file_name()));
             rt.frame(0.25);
             assert_eq!(rt.state.speech_model, model);
             assert!(rt.state.installing.is_none());
-            rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.languages()));
+            rt.click(&format!("speech-{}", SpeechModel::Cohere2Nano.file_name()));
             assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
         }
     }
@@ -2615,7 +2920,7 @@ mod tests {
 
     #[test]
     fn sidebar_shows_v5_brand_and_feedback_button_below_model_selection() {
-        assert_eq!(APP_SHORT_VERSION, "v5.0");
+        assert_eq!(APP_SHORT_VERSION, "v6.0");
         assert_eq!(FEEDBACK_FORM_URL, "https://forms.gle/5bHhbgA2NSRwJCUM9");
         let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
         rt.frame(0.);
@@ -2629,5 +2934,89 @@ mod tests {
         );
         rt.click("sidebar-feedback");
         assert!(rt.state.toast.as_deref().is_some_and(|t| t.contains("Feedback / Complaints")));
+    }
+
+    #[test]
+    fn vision_v2_5_upgrade_banner_and_settings_prompt_show_and_dismiss() {
+        let mut state = CompanionState::preview_demo();
+        state.preview_vision_update = true;
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("vision-update-banner").is_some());
+        assert!(rt.find("banner-update-vision").is_some());
+
+        // Settings -> Model also surfaces the v2.5 upgrade CTA on Ultra-fast card.
+        rt.click("nav-models");
+        rt.update(|s, _| s.cfg_snapshot.ultra_fast_mode = true);
+        rt.frame(0.1);
+        assert!(rt.find("ultra-fast-setup").is_some());
+        assert!(rt.find("btn-install-ultra-fast").is_some());
+
+        // Clicking Later dismisses the top banner for the current session.
+        rt.click("banner-dismiss-vision");
+        rt.frame(0.2);
+        assert!(rt.state.vision_update_dismissed);
+        assert!(rt.find("vision-update-banner").is_none());
+    }
+
+    #[test]
+    fn ui_language_switcher_updates_welcome_and_settings_live() {
+        let mut state = CompanionState::preview_demo();
+        state.setup_page = Some(0);
+        assert_eq!(state.cfg_snapshot.ui_language, UiLanguage::English);
+
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert!(rt.find("welcome-ui-lang").is_some());
+        assert!(rt.find_by_role("button", "Get started").is_ok());
+
+        // Switch to Simplified Chinese directly from the Welcome wizard toggle.
+        rt.try_click_by_role_in("welcome-ui-lang", "radio", "简体中文")
+            .expect("Simplified Chinese option in welcome language toggle");
+        rt.frame(0.1);
+        assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::ChineseSimplified);
+        assert!(rt.find_by_role("button", "开始使用").is_ok());
+
+        // Open Settings -> Controls and verify Chinese chrome + all tabs render cleanly.
+        rt.update(|s, _| {
+            s.setup_page = None;
+            s.tab = ActiveTab::Models;
+            s.settings_page = 2;
+        });
+        rt.frame(0.1);
+        assert!(rt.find("seg-ui-language").is_some());
+        assert!(rt.find_by_role("button", "新建会话").is_ok());
+        assert!(rt.find_by_role("button", "时间线").is_ok());
+        assert!(rt.find_by_role("button", "设置").is_ok());
+
+        // Exercise every Settings tab, Timeline, and Welcome step in Simplified Chinese.
+        let max_page = if cfg!(target_os = "macos") { 5 } else { 4 };
+        for page in 0..=max_page {
+            rt.update(|s, _| s.settings_page = page);
+            rt.frame(0.1);
+        }
+        rt.update(|s, _| s.tab = ActiveTab::Timeline);
+        rt.frame(0.1);
+        assert!(rt.find("composer-frame").is_some());
+        for step in 0..3 {
+            rt.update(|s, _| s.setup_page = Some(step));
+            rt.frame(0.1);
+            assert!(rt.find("welcome-ui-lang").is_some());
+        }
+
+        // Return to Settings -> Controls and switch back to English live.
+        rt.update(|s, _| {
+            s.setup_page = None;
+            s.tab = ActiveTab::Models;
+            s.settings_page = 2;
+        });
+        rt.frame(0.1);
+        rt.try_click_by_role_in("seg-ui-language", "radio", "English")
+            .expect("English option in Controls language toggle");
+        rt.frame(0.1);
+        assert_eq!(rt.state.cfg_snapshot.ui_language, UiLanguage::English);
+        assert!(rt.find_by_role("button", "New session").is_ok());
+        assert!(rt.find_by_role("button", "Timeline").is_ok());
+        assert!(rt.find_by_role("button", "Settings").is_ok());
     }
 }

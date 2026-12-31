@@ -1,7 +1,7 @@
 name: Windows Vietnamese ASR conversion
 on:
   push:
-    branches: [feat/notch-text-and-smart-position]
+    branches: [main, integrate/windows-main]
     paths: [scripts/prepare-vietnamese.py, .github/workflows/vi-asr-windows.yml]
   workflow_dispatch:
 permissions:

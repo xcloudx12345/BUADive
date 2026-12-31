@@ -291,10 +291,11 @@ pub fn can_quick_click_next(
         // Never quick-click inside a modal/sheet transition or when a destructive label is targeted.
         let next_id = next.args.get("id").and_then(|v| v.as_str());
         let next_name = next.args.get("name").and_then(|v| v.as_str());
-        if let Some(node) = snap.find_node(next_id, next_name) {
-            if node.is_protected {
-                return false;
-            }
+        // The next target may only exist after the current dialog closes.
+        // Refresh before resolving it instead of grounding against stale controls.
+        let Some(node) = snap.find_node(next_id, next_name) else { return false };
+        if node.is_protected || !node.is_enabled || !node.is_interactive() {
+            return false;
         }
     }
     true
@@ -373,6 +374,12 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
             "cumpara",
             "plateste",
             "finalizeaza",
+            // German, beyond the labels that `is_consequential_label` knows
+            "abmelden",
+            "anmelden",
+            "konto wechseln",
+            "entfernen",
+            "bestätigen",
         ];
         // French, without accents
         const HELD_FRENCH: &[&str] = &[
@@ -382,6 +389,13 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
         ];
         let french = buadive_core::french::fold(&node.name);
         if HELD_FRENCH.iter().any(|kw| french.contains(kw)) {
+            return false;
+        }
+        const HELD_CHINESE: &[&str] = &[
+            "退出登录", "注销", "切换账号", "登录", "删除", "发送", "发布", "支付", "付款",
+            "购买", "下单", "提交", "确认", "转账", "提现",
+        ];
+        if HELD_CHINESE.iter().any(|kw| node.name.contains(kw)) {
             return false;
         }
         if HELD_ACCOUNT_OR_COMMIT.iter().any(|kw| low.contains(kw)) || is_consequential_label(&node.name) {
@@ -792,6 +806,12 @@ mod tests {
             tool: "click".into(),
             args: json!({"id": "e1", "expect_text": "7"}),
         };
+        let mut snap = mk_snap(vec![btn("e1", "7", None)], "Calculator");
+        assert!(!can_quick_click_next(&s1, &s2, Some(&snap)));
+        snap.nodes.push(btn("e2", "Plus", None));
+        assert!(can_quick_click_next(&s1, &s2, Some(&snap)));
+        snap.nodes[1].is_enabled = false;
+        assert!(!can_quick_click_next(&s1, &s2, Some(&snap)));
         assert!(can_quick_click_next(&s1, &s2, None));
         assert!(!can_quick_click_next(&s1, &s_send, None));
         assert!(!can_quick_click_next(&s_checked, &s2, None));

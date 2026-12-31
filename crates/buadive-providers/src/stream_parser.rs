@@ -717,6 +717,10 @@ const CONSEQUENTIAL_LABELS: &[&str] = &[
     "cumpara", "cumparati", "plateste", "platiti", "comanda", "comanda acum", "trimite comanda", "plaseaza comanda",
     "plasati comanda", "finalizeaza comanda", "finalizati comanda", "confirma comanda", "confirma plata",
     "autorizeaza", "transfera", "sterge", "stergeti", "elimina", "eliminati",
+    // German
+    "senden", "absenden", "abschicken", "posten", "veröffentlichen", "kommentieren", "kaufen", "bestellen",
+    "bestellung aufgeben", "bestellung bestätigen", "kauf abschließen", "kauf bestätigen", "bezahlen", "zahlen",
+    "zahlung bestätigen", "überweisen", "löschen", "entfernen",
 ];
 
 /// The same for labels that go on: "Send message", "Kup teraz".
@@ -727,6 +731,14 @@ const CONSEQUENTIAL_PREFIXES: &[&str] = &[
     // Romanian, without diacritics
     "trimite ", "trimiteti ", "publica ", "posteaza ", "cumpara ", "cumparati ", "plateste ", "platiti ",
     "sterge ", "stergeti ", "elimina ", "eliminati ",
+    // German
+    "senden ", "kaufen ", "bestellen ", "bezahlen ", "löschen ",
+];
+
+/// German puts the verb last: "Nachricht senden", "Zahlungspflichtig bestellen", "Endgültig löschen".
+const CONSEQUENTIAL_SUFFIXES: &[&str] = &[
+    " senden", " absenden", " abschicken", " veröffentlichen", " kaufen", " bestellen", " bezahlen", " zahlen",
+    " überweisen", " löschen",
 ];
 
 /// Whether a control with this label sends, publishes, buys or deletes something.
@@ -736,7 +748,8 @@ pub fn is_consequential_label(label: &str) -> bool {
     // "Delete…" and "🗑 Delete"
     let low = low.trim_matches(|c: char| !c.is_alphanumeric());
     // These reorder shapes in drawing apps.
-    if ["send to back", "send backward", "trimite in spate", "trimite mai in spate", "trimite in plan"]
+    if ["send to back", "send backward", "trimite in spate", "trimite mai in spate", "trimite in plan",
+        "in den hintergrund", "nach hinten"]
         .iter()
         .any(|p| low.starts_with(p))
     {
@@ -744,21 +757,31 @@ pub fn is_consequential_label(label: &str) -> bool {
     }
     CONSEQUENTIAL_LABELS.contains(&low)
         || CONSEQUENTIAL_PREFIXES.iter().any(|p| low.starts_with(p))
+        || CONSEQUENTIAL_SUFFIXES.iter().any(|s| low.ends_with(s))
         || buadive_core::french::is_consequential_label(label)
+        || buadive_core::chinese::is_consequential_label(label)
 }
 
 /// Whether Enter in a text box with this label sends a message or comment.
 pub fn is_message_field(label: &str) -> bool {
-    if buadive_core::french::is_search_field(label) {
+    if buadive_core::french::is_search_field(label)
+        || buadive_core::chinese::is_search_field(label)
+    {
         return false;
     }
-    if buadive_core::french::is_message_field(label) {
+    if buadive_core::french::is_message_field(label)
+        || buadive_core::chinese::is_message_field(label)
+    {
         return true;
     }
     let low = buadive_core::romanian::fold(label);
-    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun"]
+    // Whole German words, because "Benachrichtigungen" and "Verantwortlich" are not message boxes.
+    let german = |test: fn(&str) -> bool| low.split(|c: char| !c.is_alphanumeric()).any(test);
+    (["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun", "komment"]
         .iter().any(|w| low.contains(w))
+        || german(|w| w.starts_with("nachricht") || w.ends_with("nachricht") || w.starts_with("antwort")))
         && !["search", "szukaj", "cauta"].iter().any(|w| low.contains(w))
+        && !german(|w| w.starts_with("such") || w.starts_with("durchsuch"))
 }
 
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
@@ -1063,6 +1086,24 @@ mod tests {
     }
 
     #[test]
+    fn chinese_labels_need_authorization() {
+        for label in ["发送", "立即支付", "支付 ¥99", "永久删除", "🗑 删除文件", "提交订单"] {
+            assert!(is_consequential_label(label), "{label}");
+            let step = serde_json::json!({ "name": label });
+            assert!(is_consequential_step("click", &step), "{label}");
+        }
+        for label in ["取消", "保存", "搜索", "置于底层"] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
+        for label in ["输入消息", "写评论", "发布你的回复"] {
+            assert!(is_message_field(label), "{label}");
+        }
+        for label in ["搜索消息", "搜索推特"] {
+            assert!(!is_message_field(label), "{label}");
+        }
+    }
+
+    #[test]
     fn romanian_labels_need_authorization_with_and_without_diacritics() {
         for label in [
             "Trimite", "TRIMITE", "Trimiteți", "Trimite mesajul", "Șterge", "Şterge", "Sterge", "Ștergeți definitiv",
@@ -1081,6 +1122,29 @@ mod tests {
             assert!(is_message_field(label), "{label}");
         }
         for label in ["Caută în mesaje", "Căutați mesaje", "Titlu"] {
+            assert!(!is_message_field(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn german_labels_need_authorization_with_the_verb_first_or_last() {
+        for label in [
+            "Senden", "SENDEN", "Senden (Strg+Eingabe)", "Nachricht senden", "Abschicken", "🗑 Löschen", "LÖSCHEN",
+            "Endgültig löschen", "Entfernen", "Jetzt kaufen", "Zahlungspflichtig bestellen", "Bestellung aufgeben",
+            "Mit PayPal bezahlen", "Überweisen", "Veröffentlichen",
+        ] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        for label in [
+            "Abbrechen", "Gesendet", "Absender", "Meine Bestellungen", "Gelöschte Elemente", "Kaufberatung",
+            "Offene Posten", "In den Hintergrund senden", "Nach hinten senden", "In den Einkaufswagen",
+        ] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
+        for label in ["Nachricht schreiben", "Direktnachricht an Anna", "Kommentieren…", "Antworten"] {
+            assert!(is_message_field(label), "{label}");
+        }
+        for label in ["Nachrichten durchsuchen", "Suche in Nachrichten", "Benachrichtigungen", "Verantwortlich"] {
             assert!(!is_message_field(label), "{label}");
         }
     }

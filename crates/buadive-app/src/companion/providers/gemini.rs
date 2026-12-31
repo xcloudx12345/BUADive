@@ -20,9 +20,10 @@ fn url_edit_mut(s: &mut CompanionState) -> &mut TextEdit {
 }
 
 fn extras(s: &CompanionState, k: &Kit) -> El {
+    let lang = s.lang();
     toggle_row(
-        "Free Gemini key",
-        "Sends fewer requests by waiting for the end of your sentence, and asks another free model when one is at its limit. With Flash-Lite selected, Helium draws and plans complex tasks.",
+        tr(lang, "Free Gemini key"),
+        tr(lang, "Sends fewer requests by waiting for the end of your sentence, and asks another free model when one is at its limit. With Flash-Lite selected, Helium draws and plans complex tasks."),
         s.cfg_snapshot.api().gemini_free_key,
         "sw-gemini-free-key",
         |s: &mut CompanionState| {

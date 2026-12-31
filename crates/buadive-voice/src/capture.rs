@@ -23,6 +23,8 @@ pub struct VoiceUiState {
     pub ready: bool,
     pub listening: bool,
     pub monitoring: bool,
+    pub enrollment_started: Option<Instant>,
+    pub enrollment_result: Option<String>,
     /// True when the local STT model was automatically unloaded after inactivity to free RAM.
     /// Pressing the mic shortcut reloads it seamlessly on demand.
     pub unloaded_idle: bool,
@@ -32,7 +34,6 @@ pub struct VoiceUiState {
     pub backend_label: String,
     pub partial_transcript: String,
     pub last_heard: String,
-    #[cfg(any(windows, target_os = "linux"))]
     /// Only actual VAD frames refresh the indicator, never background RMS.
     pub last_voice_frame: Option<Instant>,
     pub rms_level: f32,
@@ -202,6 +203,18 @@ impl VoiceEngine {
         let _ = self.tx.send(VoiceCmd::MonitorFeedback);
     }
 
+    /// Capture one local sample without routing it as a desktop command.
+    pub fn enroll_speaker(&self) {
+        let mut state = self.ui_state.write();
+        if !state.ready || self.is_listening() || self.confirm_intercept.load(Ordering::SeqCst) {
+            return;
+        }
+        state.enrollment_started = Some(Instant::now());
+        state.enrollment_result = None;
+        drop(state);
+        self.start_listening();
+    }
+
     pub fn start_listening(&self) {
         self.speech_guard.cancel_on_barge_in();
         self.listening_flag.store(true, Ordering::SeqCst);
@@ -301,7 +314,7 @@ fn run_with_config(
 ) -> Option<VoiceConfig> {
     speech_guard.set_mode(cfg.feedback_mode);
     let profile = SpeakerProfile::load(&SpeakerProfile::default_path());
-    let speaker_verifier = SpeakerVerifier::new(
+    let mut speaker_verifier = SpeakerVerifier::new(
         cfg.speaker_filter_enabled,
         cfg.speaker_threshold,
         profile,
@@ -442,6 +455,8 @@ fn run_with_config(
                     quiet_mic.as_mut().map(|mic| mic.listen()).transpose()?
                 };
                 #[cfg(target_os = "macos")]
+                tracing::trace!(target: "buadive_echo_probe", voice_processing = quiet.is_some(), mic = %dev_name, "capture opened");
+                #[cfg(target_os = "macos")]
                 let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name, cfg.raw_microphone)?) } else { None };
                 #[cfg(not(target_os = "macos"))]
                 let plain = Some(start_plain_mic(&device, &dev_name, cfg.raw_microphone)?);
@@ -470,7 +485,7 @@ fn run_with_config(
                     pcm_rx,
                     cfg.contextual_correction,
                     corrector,
-                    &speaker_verifier,
+                    &mut speaker_verifier,
                     speech_guard,
                     #[cfg(target_os = "linux")]
                     user_activated,
@@ -498,6 +513,9 @@ fn run_with_config(
                     continue;
                 }
                 Ok(ListenExit::Muted) => {
+                    if !listening_flag.load(Ordering::SeqCst) {
+                        ui.write().enrollment_started = None;
+                    }
                     #[cfg(target_os = "linux")]
                     { *user_activated = false; }
                     let mut st = ui.write();
@@ -761,11 +779,19 @@ fn run_continuous_listening(
     pcm_rx: &mpsc::Receiver<Vec<f32>>,
     contextual_correction: bool,
     corrector: &ContextSpeechCorrector,
-    speaker_verifier: &SpeakerVerifier,
+    speaker_verifier: &mut SpeakerVerifier,
     speech_guard: &SpeechFeedbackGuard,
     #[cfg(target_os = "linux")] user_activated: &mut bool,
     #[cfg(target_os = "macos")] output_changed: impl Fn() -> bool,
 ) -> Result<ListenExit> {
+    // On macOS the voice-processed mic can hear a new command during a reply.
+    // Standby still handles only its existing local controls.
+    let suppress_playback = |standby| {
+        (standby || !cfg!(target_os = "macos")) && speech_guard.suppress_commands()
+    };
+    let is_playback_echo = |heard: &str, is_stop| {
+        !cfg!(target_os = "macos") && speech_guard.is_likely_self_echo(heard, is_stop)
+    };
     let mut acc: Vec<f32> = Vec::with_capacity(4096);
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
@@ -796,6 +822,14 @@ fn run_continuous_listening(
     let mut playback = false;
     loop {
         let mut finish = false;
+        let enrollment = ui.read().enrollment_started;
+        if enrollment.is_some_and(|start| start.elapsed() > Duration::from_secs(15)) {
+            let mut state = ui.write();
+            state.enrollment_started = None;
+            state.enrollment_result = Some("Recording timed out. Try again.".into());
+            listening_flag.store(false, Ordering::SeqCst);
+            return Ok(ListenExit::Muted);
+        }
         let mut switch_now = false;
         while let Ok(c) = cmd_rx.try_recv() {
             match c {
@@ -880,7 +914,6 @@ fn run_continuous_listening(
 
             if !standby {
                 let mut st = ui.write();
-                #[cfg(any(windows, target_os = "linux"))]
                 if voiced { st.last_voice_frame = Some(Instant::now()); }
                 st.rms_level = rms;
                 st.waveform.rotate_left(1);
@@ -893,7 +926,7 @@ fn run_continuous_listening(
 
             if !stream_active {
                 if voiced {
-                    playback = speech_guard.suppress_commands();
+                    playback = suppress_playback(standby);
                     stt.begin_stream()?;
                     stream_active = true;
                     utterance = crate::steerer::next_session();
@@ -942,11 +975,15 @@ fn run_continuous_listening(
 
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
-            playback |= speech_guard.suppress_commands();
+            playback |= suppress_playback(standby);
             if let Ok(text) = stt.feed_voiced(&frame, voiced) {
                 // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
                 let trimmed = text.trim();
+                #[cfg(target_os = "macos")]
+                if !trimmed.is_empty() && trimmed != last_partial {
+                    tracing::trace!(target: "buadive_echo_probe", utterance, playback, text = %trimmed, "ASR partial before filtering");
+                }
                 if standby || playback {
                     // No partial transcript, steering, confirmations or cancel in standby.
                     if !trimmed.is_empty() && trimmed != last_partial {
@@ -964,11 +1001,12 @@ fn run_continuous_listening(
 
                     let confirming = confirm_intercept.load(Ordering::Relaxed);
                     let stop = !confirming && is_immediate_stop(&last_partial);
-                    let blocked = confirming || stop || speech_guard.is_likely_self_echo(&last_partial, false)
+                    let blocked = enrollment.is_some() || confirming || stop || speaker_verifier.requires_verification()
+                        || is_playback_echo(&last_partial, false)
                         || speech_epoch != hub.cancel_epoch();
                     #[cfg(target_os = "linux")]
                     let steering = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
-                        blocked: blocked || speaker_verifier.requires_verification(),
+                        blocked,
                         user_activated: *user_activated,
                         active_at_onset,
                         speech_epoch,
@@ -1137,8 +1175,27 @@ fn run_continuous_listening(
 
                 // A playback or standby utterance stays isolated even if playback ends
                 // or the shortcut changes mode while the final decode is in progress.
+                if ui.read().enrollment_started.is_some() && !standby {
+                    let mut sample = speaker_verifier.empty_for_enrollment();
+                    let result = sample.enroll_sample("Local user", &utterance_pcm)
+                        .and_then(|_| sample.profile().unwrap().save(&SpeakerProfile::default_path()));
+                    let mut state = ui.write();
+                    state.enrollment_started = None;
+                    state.partial_transcript.clear();
+                    state.enrollment_result = Some(match result {
+                        Ok(()) => {
+                            *speaker_verifier = sample;
+                            "Voice profile saved. Enable Filter other voices to use it.".into()
+                        }
+                        Err(e) => format!("Could not enroll: {e}"),
+                    });
+                    listening_flag.store(false, Ordering::SeqCst);
+                    return Ok(ListenExit::Muted);
+                }
                 let mut chosen_raw = chosen_raw;
-                let monitored = playback || speech_guard.suppress_commands();
+                let monitored = playback || suppress_playback(standby);
+                #[cfg(target_os = "macos")]
+                tracing::trace!(target: "buadive_echo_probe", utterance, playback = monitored, text = %chosen_raw, "ASR final before filtering");
                 if standby || monitored {
                     let may_wake = standby && wake_enabled && !monitored
                         && !confirm_intercept.load(Ordering::SeqCst)
@@ -1193,7 +1250,7 @@ fn run_continuous_listening(
                 } else if !chosen_raw.is_empty() && !is_filler_noise(&chosen_raw) && in_audience(&chosen_raw) {
                     let is_stop = !cfg!(target_os = "linux") && is_cancel_command(&chosen_raw);
                     let spk = speaker_verifier.verify(&utterance_pcm, is_stop);
-                    let echo = speech_guard.is_likely_self_echo(&chosen_raw, is_stop);
+                    let echo = is_playback_echo(&chosen_raw, is_stop);
                     let corr = if contextual_correction {
                         corrector.correct_with(&chosen_raw, fuzzy_names)
                     } else {
@@ -1602,9 +1659,12 @@ fn is_cancel_command(text: &str) -> bool {
     }
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
+        .or_else(|| buadive_core::bengali::command(text))
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
         .or_else(|| buadive_core::romanian::command(text))
         .or_else(|| buadive_core::french::command(text))
+        .or_else(|| buadive_core::turkish::command(text))
+        .or_else(|| buadive_core::chinese::command(text))
         .unwrap_or(clean);
     let mut command = clean.as_str();
     let prefixes = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].into_iter();
@@ -1655,6 +1715,27 @@ fn french_stop_words_cancel_but_requests_that_contain_them_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Arrête la musique", "N'arrête pas", "Annule la commande", "D'accord", "Oui"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn bengali_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["থামো।", "থামো, থামো!", "ঠিক আছে, থামো", "বাতিল করো"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    assert_eq!(is_cancel_command("সব থামাও"), cfg!(target_os = "linux"));
+    for text in ["ট্যাব বন্ধ করো", "সংগীত থামাও", "থামো না", "ঠিক আছে", "খোলো ইউটিউব"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn chinese_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["停止。", "停下来！", "好了，停一下", "别画了", "取消"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["停止播放音乐", "不要停止", "取消这个订单", "好的", "是的"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }

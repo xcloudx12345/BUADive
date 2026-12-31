@@ -1,4 +1,5 @@
 pub mod annotate;
+pub mod bubbles;
 pub mod apps;
 mod caption;
 pub mod clipboard;

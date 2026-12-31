@@ -1,14 +1,13 @@
+#[cfg(not(windows))]
+compile_error!("This BUADive fork supports Windows x64 only. Build with x86_64-pc-windows-msvc on Windows.");
+
 pub mod app_command;
 pub mod app_notes;
 pub mod config;
-pub mod indonesian;
+pub mod languages;
 pub mod memory;
 pub mod network;
 pub mod paths;
-pub mod arabic;
-pub mod french;
-pub mod romanian;
-pub mod russian;
 pub mod steer;
 pub mod trace;
 
@@ -17,8 +16,9 @@ pub use app_notes::{sanitize_note_line, AppNoteEntry, AppNotesStore};
 pub use config::{
     default_excluded_apps, find_moonshine_medium, is_excluded_app, moonshine_medium_installed,
     AppConfig, ByokConfig, Dive4ExperimentsConfig, HotkeyConfig, NotchMode, ProviderKind,
-    ReasoningEffort, SpeechModel, VoiceConfig, VoiceFeedbackMode,
+    ReasoningEffort, SpeechModel, UiLanguage, VoiceConfig, VoiceFeedbackMode,
 };
+pub use languages::{arabic, bengali, chinese, french, indonesian, romanian, russian, turkish};
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,
@@ -64,6 +64,9 @@ pub fn to_english(raw: &str) -> Option<String> {
     if let Some(command) = vietnamese_command(raw) { return Some(command.to_owned()); }
     russian::interpret(raw)
         .or_else(|| arabic::interpret(raw))
+        .or_else(|| bengali::interpret(raw))
+        .or_else(|| turkish::interpret(raw))
+        .or_else(|| chinese::interpret(raw))
         .or_else(|| indonesian::command(raw).map(Into::into))
         .or_else(|| romanian::interpret(raw))
         .or_else(|| french::interpret(raw))

@@ -39,6 +39,8 @@ pub struct ExecutedImageMeta {
 
 #[derive(Debug, Clone)]
 pub struct ExecutedAction {
+    /// None for ordinary actions. A missed condition must invalidate the batch suffix.
+    pub watch_matched: Option<bool>,
     #[cfg(target_os = "linux")]
     pub(crate) opened_fallback: bool,
     pub tool: String,
@@ -91,6 +93,9 @@ impl ShotTransform {
     }
 }
 
+#[cfg(target_os = "macos")]
+type ActionSpeech = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ToolExecutor {
     pub uia: UiaEngine,
@@ -100,6 +105,8 @@ pub struct ToolExecutor {
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
     pub(crate) last_shot: Arc<parking_lot::Mutex<Option<ShotTransform>>>,
+    #[cfg(target_os = "macos")]
+    action_speech: Option<ActionSpeech>,
 }
 
 /// Linux only moves the overlay for an action with an actual screen target.
@@ -319,7 +326,15 @@ impl ToolExecutor {
             uia_signal: None,
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
             last_shot: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(target_os = "macos")]
+            action_speech: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn with_action_speech(mut self, speak: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.action_speech = Some(Arc::new(speak));
+        self
     }
 
     pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
@@ -331,7 +346,12 @@ impl ToolExecutor {
     /// sends, publishes, buys or deletes, or a note that the control has none.
     pub fn approval_label(&self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>) -> Option<String> {
         let number = args.get("number").and_then(|v| v.as_u64()).and_then(|n| self.numbers.resolve(n as usize));
-        crate::consent::approval_label(tool, args, last_snap, number.as_ref().map(|(_, badge)| badge))
+        crate::consent::approval_label(tool, args, last_snap, number.as_ref().map(|(_, badge)| badge)).or_else(|| {
+            // The fuzzy app search also finds a shell for "comman" or "windows term".
+            let app = args["app"].as_str().filter(|_| tool == "open_app")?;
+            let target = self.apps.launch_targets(app).into_iter().find(|t| crate::consent::is_shell_or_script_app(t))?;
+            Some(format!("launch '{target}'"))
+        })
     }
 
     pub async fn execute(
@@ -350,7 +370,6 @@ impl ToolExecutor {
     ) -> Result<ExecutedAction> {
         self.execute_batch_step(
             tool, args, last_snap, cfg, observe_after, cancel_hub,
-            #[cfg(target_os = "linux")]
             false,
         ).await
     }
@@ -358,10 +377,8 @@ impl ToolExecutor {
     pub(crate) async fn execute_batch_step(
         &self, tool: &str, args: &Value, last_snap: Option<&UiSnapshot>, cfg: &AppConfig,
         observe_after: bool, cancel_hub: Option<SteeringHub>,
-        #[cfg(target_os = "linux")] frame_follows_keys: bool,
+        frame_follows_keys: bool,
     ) -> Result<ExecutedAction> {
-        #[cfg(not(target_os = "linux"))]
-        let frame_follows_keys = false;
         let independent = cfg.pointer_independent_mode;
         let check_cancel = || -> Result<()> {
             anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
@@ -393,6 +410,7 @@ impl ToolExecutor {
         #[cfg(target_os = "linux")]
         let mut opened_fallback = false;
         let mut opening_player_menu = false;
+        let mut confirmed_site = None;
         let mut need_dom_refresh = false;
         let mut settle_ms: u64 = 24;
         let mut refresh_budget = 0;
@@ -496,6 +514,13 @@ impl ToolExecutor {
         #[cfg(target_os = "linux")]
         check_cancel()?;
         let dispatched_at_offset_ms = started.elapsed().as_millis() as u64;
+        #[cfg(target_os = "macos")]
+        if let Some(speak) = &self.action_speech
+            && matches!(tool, "open_app" | "open_url" | "open_path" | "switch_tab" | "focus_window" | "window_control")
+        {
+            speak(&action_caption(tool, args));
+        }
+
         match tool {
             "open_url" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -510,7 +535,7 @@ impl ToolExecutor {
                 let prev_title = last_snap.map(|s| s.window.title.clone()).unwrap_or_default();
                 let reused_tab = if !incognito {
                     if let Some(site_key) = reusable_tab_query_for_url(url, args) {
-                        self.try_activate_existing_tab(&site_key, Some(url)).await
+                        self.try_activate_existing_tab(&site_key, Some(url), cancel_hub.as_ref()).await
                     } else {
                         None
                     }
@@ -518,6 +543,7 @@ impl ToolExecutor {
                     None
                 };
 
+                check_cancel()?;
                 if let Some((win, tab)) = reused_tab {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
@@ -590,11 +616,32 @@ impl ToolExecutor {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
 
-                // 1. First check ALL open browser windows for an already-open matching tab
-                //    (unless targeting generic "browser", which should focus the active browser window!).
-                if !is_generic_browser
+                // OPEN labels can identify a window without enumerating browser tabs.
+                let labeled = if target_low.ends_with(')') && target_low.contains(" (") {
+                    let wins = self.uia.list_windows().await.unwrap_or_default();
+                    unique_open_label(&wins, &target_low)
+                } else {
+                    None
+                };
+                // Profile pages often omit the site name from the tab title. Confirm the
+                // document again before preserving a deep page instead of opening the root.
+                if let (Some(prev), Some(root)) = (last_snap, fallback_url)
+                    && matches_active_site(prev, &target_low, root)
+                    && foreground_window_rect().is_some_and(|w| w.0 == prev.window.hwnd)
+                {
+                    uia_full_snapshots += 1;
+                    confirmed_site = self.uia.snapshot_foreground(90).await.ok().filter(|s| {
+                        s.window.hwnd == prev.window.hwnd && matches_active_site(s, &target_low, root)
+                            && foreground_window_rect().is_some_and(|w| w.0 == s.window.hwnd)
+                    });
+                }
+                if let Some(site) = &confirmed_site {
+                    summary = format!("Already on {}", short_label(raw_target, 22));
+                    output = format!("Already on requested site in {}. Use the current page.", site.window.title);
+                    need_dom_refresh = true;
+                } else if labeled.is_none() && !is_generic_browser
                     && let Some((win, tab)) = self
-                        .try_activate_existing_tab(raw_target, fallback_url)
+                        .try_activate_existing_tab(raw_target, fallback_url, cancel_hub.as_ref())
                         .await
                 {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
@@ -607,7 +654,10 @@ impl ToolExecutor {
                 } else {
                     // 2. Check open non-self desktop windows (e.g. Dia/Chrome for "browser",
                     //    Paint, Blender, File Explorer, T3 Code — including projects named BUADive!).
-                    let wins = self.uia.list_windows().await.unwrap_or_default();
+                    let wins = match labeled {
+                        Some(win) => vec![win],
+                        None => self.uia.list_windows().await.unwrap_or_default(),
+                    };
                     let matched_win = if is_generic_browser {
                         best_browser_window(wins.clone())
                     } else {
@@ -615,6 +665,7 @@ impl ToolExecutor {
                             .find(|w| !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low))
                             .cloned()
                     };
+                    check_cancel()?;
                     if let Some(win) = matched_win {
                         manage_window_hwnd(win.hwnd, WindowAction::Focus)?;
                         self.memory
@@ -1108,16 +1159,7 @@ impl ToolExecutor {
                         if let Some((pt, _ms, _zoomed)) = ground_visual_foveated(vis_desc, win_rect).await {
                             explicit_xy = Some(pt);
                             if let Some(snap) = last_snap {
-                                matched_node = snap
-                                    .nodes
-                                    .iter()
-                                    .filter(|n| {
-                                        n.is_enabled
-                                            && !n.is_protected
-                                            && n.is_interactive()
-                                            && n.rect.contains_point(pt.0, pt.1)
-                                    })
-                                    .min_by_key(|n| n.rect.area());
+                                matched_node = visual_control_at(&snap.nodes, pt)?;
                             }
                         }
                     }
@@ -1600,7 +1642,6 @@ impl ToolExecutor {
                     last_snap.and_then(|snap| viewport_hover_point(snap))
                 });
                 summary = format!("Pressing {}", keys);
-                #[cfg(target_os = "linux")]
                 if frame_follows_keys {
                     // Never steal focus to continue a rapid sequence after a
                     // switch. Revalidate each key against the live foreground.
@@ -2173,13 +2214,15 @@ impl ToolExecutor {
                         if let Some(w) = wins.into_iter().find(|w| {
                             !buadive_uia::is_self_window(w) && window_matches_query(w, &q_low)
                         }) {
+                            check_cancel()?;
                             let _ = manage_window_hwnd(w.hwnd, WindowAction::Focus);
                             switched = true;
                         }
                     }
                     if !switched && !is_self_target_query(&q_low) {
-                        let _ = self.try_activate_existing_tab(win_q, None).await;
+                        let _ = self.try_activate_existing_tab(win_q, None, cancel_hub.as_ref()).await;
                     }
+                    check_cancel()?;
                     tokio::time::sleep(Duration::from_millis(160)).await;
                     focused_snap = self.uia.snapshot_foreground(50).await.ok();
                 }
@@ -2846,7 +2889,9 @@ impl ToolExecutor {
 
         let obs_t0 = Instant::now();
         let had_dom_watch_spec = dom_watch_spec.is_some();
-        let new_snapshot = if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
+        let new_snapshot = if confirmed_site.is_some() {
+            confirmed_site
+        } else if let Some(spec) = dom_watch_spec.filter(|_| observe_after) {
             // Code-level parsed-DOM element-change trigger: polls UIA DOM in pure Rust with
             // zero LLM turns and triggers the EXACT millisecond the target element appears,
             // disappears, or changes from its baseline value (instantly cancellable via Stop!).
@@ -3123,6 +3168,14 @@ impl ToolExecutor {
                 output.push_str(" Menu unconfirmed. Inspect the player before retrying. Moving video is not confirmation.");
             }
         }
+        if tool == "inspect" && observe_after {
+            let snap = new_snapshot.as_ref().ok_or_else(|| anyhow!(
+                "Foreground UIA inspection failed. Previous element IDs may be stale."
+            ))?;
+            output = format!("{} ({} nodes). Use the current DOM below.",
+                if dom_changed { "Updated foreground UIA" } else { "No UIA change detected" },
+                snap.nodes.len());
+        }
         let is_raw_xy_click = tool == "click"
             && args.get("id").is_none()
             && args.get("name").is_none()
@@ -3167,6 +3220,7 @@ impl ToolExecutor {
                 || cv_saw_change);
 
         Ok(ExecutedAction {
+            watch_matched: had_dom_watch_spec.then_some(dom_watch_hit),
             #[cfg(target_os = "linux")]
             opened_fallback,
             tool: tool.to_string(),
@@ -3202,7 +3256,10 @@ impl ToolExecutor {
         &self,
         query: &str,
         url_hint: Option<&str>,
+        hub: Option<&SteeringHub>,
     ) -> Option<(WindowInfo, BrowserTab)> {
+        let cancelled = || hub.is_some_and(|h| h.is_cancelled());
+        if cancelled() { return None; }
         let (direct_candidates, memory_candidates) =
             self.build_tab_search_candidates(query, url_hint);
         if direct_candidates.is_empty() && memory_candidates.is_empty() {
@@ -3216,6 +3273,7 @@ impl ToolExecutor {
         let mut all_tabs: Vec<(WindowInfo, BrowserTab)> = Vec::new();
         let mut fallback_title_win: Option<(usize, WindowInfo)> = None;
         for win in wins {
+            if cancelled() { return None; }
             // Also check the browser's live window title directly so even if an occluded/minimized
             // WinUI browser returns 0 tabs from `list_browser_tabs`, an active matching tab STILL matches!
             let wscore = buadive_uia::score_browser_tab_match(&win.title, &direct_candidates);
@@ -3304,12 +3362,14 @@ impl ToolExecutor {
         }
 
         let (_, win, tab) = best?;
+        if cancelled() { return None; }
         let was_minimized = win.is_minimized;
         let _ = manage_window_hwnd(win.hwnd, WindowAction::Focus);
         if was_minimized {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
         if !tab.is_selected {
+            if cancelled() { return None; }
             let _ = self
                 .uia
                 .activate_browser_tab(win.hwnd, vec![tab.title.clone()])
@@ -3565,6 +3625,38 @@ fn reusable_tab_query_for_url(url: &str, args: &Value) -> Option<String> {
     site_key_from_url(trimmed)
 }
 
+fn matches_active_site(s: &UiSnapshot, query: &str, root: &str) -> bool {
+    buadive_uia::is_browser_process(&s.window.process_name)
+        && s.nodes.iter().find(|n| n.role == "doc").and_then(|n| n.value.as_deref())
+            .is_some_and(|page| matches_site_root(page, query, root))
+}
+
+fn matches_site_root(page: &str, query: &str, root: &str) -> bool {
+    let Some(host) = root.strip_prefix("https://") else { return false };
+    let host = host.strip_suffix('/').unwrap_or(host);
+    if !host.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-')) {
+        return false;
+    }
+    let Some(page) = page.strip_prefix("https://") else { return false };
+    let active = page.split(['/', '?', '#']).next().unwrap_or_default();
+    let brand = host.strip_prefix("www.").unwrap_or(host);
+    let Some((name, suffix)) = brand.split_once('.') else { return false };
+    let q = query.split_whitespace().collect::<String>();
+    !name.is_empty() && !suffix.is_empty() && active.eq_ignore_ascii_case(host)
+        && (q.eq_ignore_ascii_case(brand) || (!suffix.contains('.') && q.eq_ignore_ascii_case(name)))
+}
+
+#[test]
+fn preserve_active_profile_only_for_matching_site_root() {
+    let page = "https://huggingface.co/alisharjeell";
+    let root = "https://huggingface.co";
+    assert!(matches_site_root(page, "hugging face", root));
+    assert!(!matches_site_root(page, "collections", root));
+    assert!(!matches_site_root(page, "hugging face", "https://huggingface.co/new"));
+    assert!(!matches_site_root("https://huggingface.co.example/", "hugging face", root));
+    assert!(!matches_site_root("https://huggingface.co@other.example/", "hugging face", root));
+}
+
 fn site_key_from_url(url: &str) -> Option<String> {
     let after_scheme = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
     let host = after_scheme
@@ -3774,6 +3866,33 @@ fn player_menu_open(s: &UiSnapshot) -> bool {
                     && (n.name.starts_with("Quality") || n.name.starts_with("Chất lượng")))
                     || (n.role == "rad" && n.name.split_once('p').is_some_and(|(h, _)| h.parse::<u16>().is_ok())))
         })
+}
+
+fn unique_open_label(wins: &[WindowInfo], query_low: &str) -> Option<WindowInfo> {
+    let mut matches = wins.iter().filter(|w| {
+        let proc = w.process_name.to_ascii_lowercase();
+        let suffix = format!(" ({})", proc.trim_end_matches(".exe"));
+        !buadive_uia::is_self_window(w)
+            && query_low.strip_suffix(&suffix).is_some_and(|title| {
+                let prefix = title.trim_end_matches('…').trim_end_matches("...").trim();
+                !prefix.is_empty() && w.title.to_ascii_lowercase().starts_with(prefix)
+                    && (prefix.len() != title.len() || prefix.len() == w.title.len())
+            })
+    });
+    let win = matches.next()?;
+    matches.next().is_none().then(|| win.clone())
+}
+
+#[test]
+fn literal_open_label_skips_tab_search_only_for_unique_windows() {
+    let dia = WindowInfo {
+        hwnd: 9, title: "Main: alisharjeell (Ali Sharjeel)".into(),
+        process_name: "Dia.exe".into(), ..Default::default()
+    };
+    let label = "main: alisharjeell (ali sharj… (dia)";
+    assert_eq!(unique_open_label(&[dia.clone()], label).unwrap().hwnd, 9);
+    assert!(unique_open_label(&[dia.clone()], "main: ali (dia)").is_none());
+    assert!(unique_open_label(&[dia.clone(), dia], label).is_none());
 }
 
 fn is_chromium_or_browser(process_name: &str) -> bool {
@@ -4531,6 +4650,7 @@ fn parse_annotation_args(
 
 #[derive(Debug, Clone)]
 struct DomWatchSpec {
+    wait_for_exact: Option<String>,
     wait_for_button: Option<String>,
     wait_for: Option<String>,
     wait_gone: Option<String>,
@@ -4542,6 +4662,9 @@ struct DomWatchSpec {
 
 impl DomWatchSpec {
     fn describe(&self) -> String {
+        if let Some(ref s) = self.wait_for_exact {
+            return format!("exact status '{s}'");
+        }
         if let Some(ref s) = self.wait_for_button {
             return format!("enabled button '{s}'");
         }
@@ -4713,6 +4836,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
             None
         })
     };
+    let wait_for_exact = get_str(&["wait_for_exact"]);
     let wait_for_button = get_str_or_pipe(&["wait_for_button"]);
     let wait_for = get_str_or_pipe(&["wait_for", "until_appears", "appear"]);
     let wait_gone = get_str_or_pipe(&["wait_gone", "until_gone", "disappear"]);
@@ -4721,7 +4845,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     let watch_text = get_str(&["watch_text", "last_message"]);
     let mut current_value = get_str(&["current_value", "current", "from_value"]);
 
-    if wait_for_button.is_none() && wait_for.is_none()
+    if wait_for_exact.is_none() && wait_for_button.is_none() && wait_for.is_none()
         && wait_gone.is_none()
         && watch_id.is_none()
         && watch_name.is_none()
@@ -4739,6 +4863,7 @@ fn parse_dom_watch_spec(args: &Value, last_snap: Option<&UiSnapshot>) -> Option<
     }
 
     Some(DomWatchSpec {
+        wait_for_exact,
         wait_for_button,
         wait_for,
         wait_gone,
@@ -4766,6 +4891,18 @@ fn eval_dom_watch_predicate(
     snap: &UiSnapshot,
     baseline: Option<&UiSnapshot>,
 ) -> Option<String> {
+    if let Some(expected) = &spec.wait_for_exact {
+        if baseline.is_some_and(|b| b.window.hwnd != snap.window.hwnd) {
+            return None;
+        }
+        let mut hits = snap.nodes.iter().filter(|node| {
+            matches!(node.role.as_str(), "text" | "status" | "label")
+                && (node.name.trim().eq_ignore_ascii_case(expected)
+                    || node.value.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case(expected)))
+        });
+        let hit = hits.next()?;
+        return hits.next().is_none().then(|| format!("Exact status {expected} ({})", hit.id));
+    }
     if let Some(ref names) = spec.wait_for_button {
         return enabled_button(snap, names).map(|n| format!("Enabled {} ({})", n.name, n.id));
     }
@@ -5375,6 +5512,28 @@ mod tests {
             ..Default::default()
         };
 
+        // Vary the event order and delay. Neither instructions nor a matching
+        // control in another window may release the queued action.
+        for delay in 1..=24 {
+            let mut board = UiSnapshot::default();
+            board.nodes.push(mk_node("e1", "text", "Wait for Relay online", None));
+            board.nodes.push(mk_node("e2", "btn", "Relay online", None));
+            board.nodes.push(mk_node("e3", "text", "Relay online soon", None));
+            let initial = board.clone();
+            let gate = parse_dom_watch_spec(&serde_json::json!({"wait_for_exact":"Relay online"}), None).unwrap();
+            for tick in 0..=delay {
+                if tick == delay {
+                    board.nodes[2].name = " RELAY ONLINE ".into();
+                }
+                assert_eq!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_some(), tick == delay);
+            }
+            board.window.hwnd += 1;
+            assert!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_none());
+            board.window.hwnd = initial.window.hwnd;
+            board.nodes.push(mk_node("e4", "text", "Relay online", None));
+            assert!(eval_dom_watch_predicate(&gate, &board, Some(&initial)).is_none());
+        }
+
         let mut round = UiSnapshot::default();
         let alternatives = serde_json::json!({"wait_for_button":["DESCEND ▼","SURFACE ▲"]});
         let spec = parse_dom_watch_spec(&alternatives, None).unwrap();
@@ -5743,6 +5902,43 @@ fn foveated_crop_clamps_to_negative_multi_monitor_and_edge_bounds() {
     // Center point: exact 448x448 tile around center
     let mid = compute_foveated_crop((2880, -540), mon, 448);
     assert_eq!(mid, (2656, -764, 3104, -316));
+}
+
+// A scrollable document is interactive in UIA, but its center is unrelated
+// to the point located by vision. Preserve that point on custom surfaces.
+fn visual_control_at(nodes: &[UiNode], pt: (i32, i32)) -> Result<Option<&UiNode>> {
+    let mut hit = None;
+    for node in nodes.iter().filter(|n| n.rect.contains_point(pt.0, pt.1)) {
+        anyhow::ensure!(!node.is_protected, "Protected visual target");
+        if !node.is_interactive() || matches!(node.role.as_str(), "doc" | "pane" | "window" | "group") {
+            continue;
+        }
+        if hit.is_none_or(|prev: &UiNode| node.rect.area() < prev.rect.area()) {
+            hit = Some(node);
+        }
+    }
+    anyhow::ensure!(hit.is_none_or(|n| n.is_enabled), "Disabled visual target");
+    Ok(hit)
+}
+
+#[test]
+fn visual_points_do_not_snap_to_page_centers() {
+    let mut nodes = vec![UiNode {
+        role: "doc".into(), actions: vec![buadive_uia::UiAction::Scroll], is_enabled: true,
+        rect: buadive_uia::Rect { left: 0, top: 0, right: 800, bottom: 600 },
+        ..Default::default()
+    }];
+    assert!(visual_control_at(&nodes, (30, 40)).unwrap().is_none());
+    nodes.push(UiNode {
+        role: "btn".into(), is_enabled: true,
+        rect: buadive_uia::Rect { left: 20, top: 30, right: 60, bottom: 50 },
+        ..Default::default()
+    });
+    assert_eq!(visual_control_at(&nodes, (30, 40)).unwrap().unwrap().role, "btn");
+    nodes[1].is_enabled = false;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
+    nodes[1].is_protected = true;
+    assert!(visual_control_at(&nodes, (30, 40)).is_err());
 }
 
 #[cfg(any(windows, target_os = "linux"))]

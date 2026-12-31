@@ -181,6 +181,8 @@ impl ObservationRing {
                                 .map(|s| s.window.title.clone())
                                 .unwrap_or_default();
                             let goal = ring.goal_hint.read().clone();
+                            // Inference time counts against the frame freshness budget.
+                            let captured_at = Instant::now();
                             let shot = tokio::task::spawn_blocking(|| {
                                 buadive_cursor::capture_screenshot(
                                     buadive_cursor::ScreenResolution::P480,
@@ -209,7 +211,7 @@ impl ObservationRing {
                                             win_title,
                                             summary: eye.summary,
                                             infer_ms: eye.elapsed_ms,
-                                            captured_at: Instant::now(),
+                                            captured_at,
                                         });
                                         last_luma = Some(curr);
                                         last_infer_at = Some(Instant::now());

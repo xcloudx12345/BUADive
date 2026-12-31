@@ -39,7 +39,7 @@ fontdue = "0.9"
 clap = { version = "4.5", features = ["derive"] }
 arboard = "3.4"
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["shell-layout"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["shell-layout", "extra-widgets"] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["slim-web-icons"] }
 windows = { version = "0.58", features = [
     "implement",
@@ -62,16 +62,6 @@ windows = { version = "0.58", features = [
     "Win32_UI_HiDpi",
 ] }
 windows-core = "0.58"
-objc2 = "0.6"
-objc2-foundation = "0.3"
-objc2-app-kit = "0.3"
-objc2-application-services = "0.3"
-objc2-core-foundation = "0.3"
-objc2-core-graphics = "0.3"
-objc2-quartz-core = "0.3"
-objc2-screen-capture-kit = "0.3"
-block2 = "0.6"
-dispatch2 = "0.3"
 
 buadive-core = { path = "crates/buadive-core" }
 buadive-uia = { path = "crates/buadive-uia" }

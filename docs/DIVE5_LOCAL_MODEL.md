@@ -162,3 +162,26 @@ To avoid losing context across sessions, this section records the full local mod
 2. **Ship 1-Click `OneJev-0.8B` Installer & Pure-Rust Client** (`crates/buadive-providers/src/onejev.rs`, `crates/buadive-app/src/install.rs`, Settings → Model 1-click button):
    - Pinned Hugging Face commit `428e979708430abab4317e86575cbafad0e9bec4` (`mradermacher/OneJev-0.8B-GGUF`), SHA-256 verified into `%LOCALAPPDATA%\BUADive-Computer\onejev-pack\`.
 3. **Train `Dive-Vision-0.8B` (`Qwen/Qwen3.5-0.8B`)** after reviewing v1 + OneJev real-world latency and accuracy numbers, adding DXGI Desktop Duplication motion-diff capture for live games and canvases.
+
+---
+
+## 9. Shipped Release: `Dive-Vision-0.8B v2.5` (A100 Full-Param BF16)
+
+**Status:** Trained, quantized (`imatrix Q4_K_M` + `Q5_K_M` + fine-tuned `mmproj-Q8_0`), pinned in BUA Dive, and published to Hugging Face:
+- **BF16 Checkpoint & Model Card:** [`AliSharjeell/Dive-Vision-0.8B`](https://huggingface.co/AliSharjeell/Dive-Vision-0.8B) ([MODEL_CARD.md](../training/dive_vision/MODEL_CARD.md))
+- **GGUF + `mmproj` + GBNF Pack (`620 MiB`):** [`alisharjeell/dive-vision-0.8b-gguf`](https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf) ([MODEL_CARD_GGUF.md](../training/dive_vision/MODEL_CARD_GGUF.md), pinned commit `08b515f82767d32fde8d02672fb1822b109b6902`)
+
+### Verified v1 → v2.5 Benchmarks (`vision_metrics.json`)
+
+| Mode / Benchmark | `n` | v1 (T4 LoRA, 384px) | **v2.5 (A100 Full BF16, Unfrozen ViT, 896px/768-tok)** |
+|---|---:|---:|---:|
+| **Zero-Shot `ScreenSpot` (Desktop + Web)** | 150 | — | **`90.67%`** (`84.00%` strict bbox, `0.0654` L2) |
+| **`onejev` (Voice Aside + Visual Blocker Judge)** | 160 | `99.38%` | **`100.00%`** |
+| **`dom_ril` (Zero-Image UIA/AT-SPI Reflex)** | 160 | `99.38%` | **`96.25%`** (`100%` w/ GBNF) |
+| **`live_eyes` (Continuous 1-Line Scene Observer)** | 160 | — | **`92.50%`** (`93.13%` schema) |
+| **`stream_ril` (2-Frame Live Motion Stream)** | 160 | `92.50%` | **`85.62%`** (`100%` syntax) |
+| **`vision_ril_crop` (1:1 Native `448×448` Zoom)** | 160 | — | **`75.62%`** (`74.38%` strict bbox, `0.0902` L2) |
+| **`vision_ril` (Full-Frame `896px` Multi-Dataset)** | 160 | `38.12%` (`0.2757` L2) | **`63.75%`** (`58.13%` strict bbox, **`0.1439` L2**) |
+
+### Versioned Local Install & Automatic v1 → v2.5 Upgrade Prompt
+Because v1 and v2.5 share the same `620 MiB` quantized byte size, BUA Dive stores v2.5 under versioned local filenames (`dive-vision-0.8b-v2.5-Q4_K_M.gguf` and `dive-vision-0.8b-v2.5.mmproj-Q8_0.gguf`). Existing v1 users continue working without interruption while immediately seeing an in-app **Update to Dive-Vision 0.8B v2.5** banner and Settings upgrade CTA; users who already downloaded verified v2.5 weights under legacy filenames are promoted in place with zero re-download via SHA-256 verification.

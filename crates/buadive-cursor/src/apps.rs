@@ -100,6 +100,17 @@ impl AppCatalog {
         scored.into_iter().take(limit).map(|(_, a)| a.clone()).collect()
     }
 
+    /// The alias and the best catalog match that `launch_app` would try, without starting anything.
+    pub fn launch_targets(&self, app_query: &str) -> Vec<String> {
+        let q = app_query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let alias = platform::alias(&q.to_ascii_lowercase()).map(str::to_string);
+        let best = self.search(Some(q), 1).into_iter().next().map(|app| app.launch_target);
+        alias.into_iter().chain(best).collect()
+    }
+
     /// Resolves a user-friendly app name ("spotify", "vs code", "calc", "chrome") and launches it instantly.
     pub fn launch_app(&self, app_query: &str, args: Option<&str>) -> Result<String> {
         let q = app_query.trim();
@@ -112,8 +123,15 @@ impl AppCatalog {
             ));
         }
 
+        // Direct macOS System Settings deep link (validated strictly like `open_url`)
+        if is_macos_settings_uri(app_query) {
+            let normalized = normalize_url(app_query)?;
+            shell_execute(&normalized, None)?;
+            return Ok(format!("Launched '{}'", normalized));
+        }
+
         // Direct path or exe/uri?
-        if Path::new(q).exists() || q.contains("://") || q.starts_with("ms-") || q.starts_with("shell:") {
+        if Path::new(q).exists() || is_direct_launch_uri(q) {
             shell_execute(q, args)?;
             return Ok(format!("Launched '{}'", q));
         }
@@ -138,38 +156,22 @@ impl AppCatalog {
     }
 
     pub fn open_url(url: &str) -> Result<String> {
-        let trimmed = url.trim();
-        let normalized = if trimmed.contains("://") || trimmed.contains(':') && !trimmed.starts_with('/') {
-            let low = trimmed.to_ascii_lowercase();
-            // Strict scheme allowlist (#62): block file://, javascript:, ms-msdt:, search-ms:, cmd:, etc.
-            let allowed = low.starts_with("https://")
-                || low.starts_with("http://")
-                || low.starts_with("mailto:")
-                || low.starts_with("ms-settings:");
-            if !allowed {
-                return Err(anyhow!(
-                    "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings allowed)",
-                    trimmed
-                ));
-            }
-            trimmed.to_string()
-        } else {
-            format!("https://{}", trimmed)
-        };
+        let normalized = normalize_url(url)?;
         shell_execute(&normalized, None)?;
         Ok(format!("Opened URL {}", normalized))
+    }
+
+    /// Opens Trace Engine for Connect Trace in Settings. Its link stays out of the `open_url`
+    /// allowlist, so the agent's tools cannot use it.
+    pub fn open_trace_engine() -> Result<()> {
+        shell_execute("traceengine://connect", None)
     }
 
     /// Launches a fresh incognito / private browser window directly to `url` (Chrome `--incognito`,
     /// Edge `--inprivate`, or Firefox `-private-window`) — ideal for clean sessions or daily web
     /// games already completed in the user's primary browser.
     pub fn open_url_incognito(url: &str) -> Result<String> {
-        let trimmed = url.trim();
-        let normalized = if trimmed.contains("://") {
-            trimmed.to_string()
-        } else {
-            format!("https://{}", trimmed)
-        };
+        let normalized = normalize_incognito_url(url)?;
         if let Some(label) = platform::open_private(&normalized)? {
             return Ok(format!("Opened {} in {}", normalized, label));
         }
@@ -285,6 +287,153 @@ pub(crate) fn home() -> PathBuf {
     })
 }
 
+const MACOS_SETTINGS_SCHEME: &str = "x-apple.systempreferences:";
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .and_then(|_| s.get(prefix.len()..))
+}
+
+fn is_safe_settings_uri_body(rest: &str) -> bool {
+    rest.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '.' | '-' | '_' | '?' | '=' | '&' | '/' | '%' | ':' | '+' | '#' | '~' | ','
+            )
+    })
+}
+
+fn validate_http_rest(rest: &str, original: &str) -> Result<()> {
+    if rest.chars().any(char::is_whitespace) {
+        return Err(anyhow!(
+            "Blocked URL containing whitespace in '{}'",
+            original
+        ));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty()
+        || authority.starts_with('-')
+        || authority.starts_with('.')
+        || authority.contains('\\')
+    {
+        return Err(anyhow!("Invalid URL host in '{}'", original));
+    }
+    Ok(())
+}
+
+fn is_macos_settings_uri(raw: &str) -> bool {
+    raw.trim()
+        .to_ascii_lowercase()
+        .starts_with(MACOS_SETTINGS_SCHEME)
+}
+
+fn is_direct_launch_uri(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    low.contains("://")
+        || low.starts_with("ms-")
+        || low.starts_with("shell:")
+        || low.starts_with(MACOS_SETTINGS_SCHEME)
+}
+
+/// Validates and normalizes a URL for `AppCatalog::open_url`.
+///
+/// Enforces a strict scheme allowlist (#62): only `https://`, `http://`, `mailto:`,
+/// `ms-settings:`, and `x-apple.systempreferences:` (or bare web hostnames normalized
+/// to `https://`) are permitted. Control characters and unsafe URI schemes (`file://`,
+/// `javascript:`, `data:`, `ms-msdt:`, `search-ms:`, `cmd:`, `chrome://`, `about:`, etc.)
+/// are rejected.
+fn normalize_url(url: &str) -> Result<String> {
+    if url.chars().any(char::is_control) {
+        return Err(anyhow!("Blocked URL containing control characters"));
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("URL is empty"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(anyhow!("Blocked non-URL path in '{}'", trimmed));
+    }
+
+    if trimmed.contains("://") || trimmed.contains(':') {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
+            validate_http_rest(rest, trimmed)?;
+            return Ok(format!("https://{rest}"));
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+            validate_http_rest(rest, trimmed)?;
+            return Ok(format!("http://{rest}"));
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "mailto:") {
+            if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+                return Err(anyhow!("Invalid mailto URL '{}'", trimmed));
+            }
+            return Ok(format!("mailto:{rest}"));
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "ms-settings:") {
+            if !is_safe_settings_uri_body(rest) {
+                return Err(anyhow!("Invalid ms-settings URL '{}'", trimmed));
+            }
+            return Ok(format!("ms-settings:{rest}"));
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, MACOS_SETTINGS_SCHEME) {
+            if !is_safe_settings_uri_body(rest) {
+                return Err(anyhow!(
+                    "Invalid x-apple.systempreferences URL '{}'",
+                    trimmed
+                ));
+            }
+            return Ok(format!("{MACOS_SETTINGS_SCHEME}{rest}"));
+        }
+        return Err(anyhow!(
+            "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings/x-apple.systempreferences allowed)",
+            trimmed
+        ));
+    }
+
+    validate_http_rest(trimmed, trimmed)?;
+    Ok(format!("https://{trimmed}"))
+}
+
+/// Validates and normalizes a web URL for `AppCatalog::open_url_incognito`.
+///
+/// Strictly permits only `http://` and `https://` (or bare web hostnames normalized
+/// to `https://`). Rejects all non-web schemes (`file://`, `javascript:`, `data:`,
+/// `mailto:`, `ms-settings:`, `x-apple.systempreferences:`, `chrome://`, `about:`,
+/// `ms-msdt:`, `search-ms:`, `cmd:`, etc.) and control characters before invoking
+/// any private browser launcher.
+fn normalize_incognito_url(url: &str) -> Result<String> {
+    if url.chars().any(char::is_control) {
+        return Err(anyhow!("Blocked URL containing control characters"));
+    }
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("URL is empty"));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(anyhow!("Blocked non-URL path in '{}'", trimmed));
+    }
+
+    if trimmed.contains("://") || trimmed.contains(':') {
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "https://") {
+            validate_http_rest(rest, trimmed)?;
+            return Ok(format!("https://{rest}"));
+        }
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+            validate_http_rest(rest, trimmed)?;
+            return Ok(format!("http://{rest}"));
+        }
+        return Err(anyhow!(
+            "Blocked unsafe incognito URL scheme in '{}' (only http/https allowed)",
+            trimmed
+        ));
+    }
+
+    validate_http_rest(trimmed, trimmed)?;
+    Ok(format!("https://{trimmed}"))
+}
+
 fn is_self_app_name(name: &str) -> bool {
     let low = name.trim().to_ascii_lowercase();
     let compact: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
@@ -358,6 +507,8 @@ mod tests {
         let calc = cat.search(Some(query), 3);
         assert!(!calc.is_empty());
         assert_eq!(calc[0].name, name);
+        #[cfg(windows)]
+        assert!(cat.launch_targets("comman").contains(&"cmd.exe".to_string()));
 
         let desktop = AppCatalog::resolve_known_path("Desktop");
         assert!(desktop.ends_with("Desktop"));
@@ -365,8 +516,299 @@ mod tests {
         assert!(is_self_app_name("buadive.exe"));
         assert!(cat.launch_app("BUA Dive", None).is_err());
         // Unsafe URI schemes MUST be rejected by open_url (#62)
-        for bad in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "ms-msdt:/id", "search-ms:query=pass"] {
+        for bad in [
+            "file:///C:/Windows/win.ini",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ms-msdt:/id",
+            "search-ms:query=pass",
+            "cmd:/c calc",
+            "chrome://settings",
+            "about:blank",
+            "traceengine://connect",
+            "x-apple.other:foo",
+            "x-apple.systempreferences-evil:foo",
+        ] {
             assert!(AppCatalog::open_url(bad).is_err(), "expected open_url to reject {bad}");
+        }
+    }
+
+    #[test]
+    fn normalize_url_allows_safe_web_mailto_and_settings_schemes() {
+        let cases = [
+            ("https://example.com", "https://example.com"),
+            ("  https://example.com/Path?a=1  ", "https://example.com/Path?a=1"),
+            ("HTTPS://Example.COM/CasePath", "https://Example.COM/CasePath"),
+            ("http://localhost:3000/api", "http://localhost:3000/api"),
+            ("HTTP://127.0.0.1:8080/health", "http://127.0.0.1:8080/health"),
+            ("http://[::1]:8080/test", "http://[::1]:8080/test"),
+            ("example.com", "https://example.com"),
+            ("docs.new", "https://docs.new"),
+            ("https://linear.app", "https://linear.app"),
+            ("mailto:alice@example.com", "mailto:alice@example.com"),
+            ("MAILTO:Alice@Example.com", "mailto:Alice@Example.com"),
+            ("ms-settings:", "ms-settings:"),
+            ("ms-settings:privacy-webcam", "ms-settings:privacy-webcam"),
+            ("MS-SETTINGS:Display", "ms-settings:Display"),
+            ("x-apple.systempreferences:", "x-apple.systempreferences:"),
+            (
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            ),
+            (
+                "X-APPLE.SYSTEMPREFERENCES:com.apple.preference.security?Privacy_ScreenCapture",
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+            ),
+            (
+                "x-apple.systempreferences:com.apple.preference.notifications?id=com.buadive.app",
+                "x-apple.systempreferences:com.apple.preference.notifications?id=com.buadive.app",
+            ),
+            (
+                "x-apple.systempreferences:com.apple.WiFi-Settings.extension",
+                "x-apple.systempreferences:com.apple.WiFi-Settings.extension",
+            ),
+        ];
+        for (input, expected) in cases {
+            let got = normalize_url(input)
+                .unwrap_or_else(|err| panic!("expected normalize_url to allow '{input}': {err}"));
+            assert_eq!(got, expected, "unexpected normalization for '{input}'");
+        }
+    }
+
+    #[test]
+    fn normalize_url_and_open_url_block_unsafe_schemes_and_malformed_inputs() {
+        let blocked = [
+            "",
+            "   ",
+            "/etc/passwd",
+            "//evil.com",
+            r"\\server\share",
+            "C:\\Windows\\System32\\calc.exe",
+            "https://",
+            "http://",
+            "https:///etc/passwd",
+            "https://-bad.example",
+            "--incognito",
+            "file:///etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "FILE:///etc/passwd",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "DATA:text/plain,hello",
+            "ms-msdt:/id",
+            "search-ms:query=pass",
+            "cmd:/c calc",
+            "vbscript:msgbox(1)",
+            "chrome://settings",
+            "edge://settings",
+            "about:blank",
+            "ftp://example.com",
+            "shell:appsFolder\\Microsoft.WindowsCalculator",
+            "traceengine://connect",
+            "mailto:",
+            "mailto:alice@example.com bad",
+            "ms-settings:privacy foo",
+            "ms-settings:privacy\nfoo",
+            "x-apple.other:com.apple.preference.security",
+            "x-apple.systempreferences-evil:foo",
+            "x-apple.systempreferences:com.apple.preference.security bad",
+            "x-apple.systempreferences:com.apple.preference.security\tbad",
+            "x-apple.systempreferences:com.apple.preference.security\nbad",
+            "x-apple.systempreferences:com.apple.preference.security\0",
+            "x-apple.systempreferences:com.apple.preference.security;id",
+            "https://example.com --evil-flag",
+            "https://example.com\n--evil-flag",
+            "https://example.com\r\n",
+            "https://example.com\tfoo",
+            "https://example.com\0",
+            "\x1bhttps://example.com",
+            "http:example.com",
+            "https:example.com",
+        ];
+        for bad in blocked {
+            assert!(
+                normalize_url(bad).is_err(),
+                "expected normalize_url to reject {bad:?}"
+            );
+            assert!(
+                AppCatalog::open_url(bad).is_err(),
+                "expected open_url to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_incognito_url_allows_only_http_and_https() {
+        let allowed = [
+            ("https://example.com", "https://example.com"),
+            ("  https://example.com/Path?a=1  ", "https://example.com/Path?a=1"),
+            ("HTTPS://Example.COM/CasePath", "https://Example.COM/CasePath"),
+            ("http://localhost:3000/api", "http://localhost:3000/api"),
+            ("HTTP://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://[::1]:8080/test", "http://[::1]:8080/test"),
+            ("example.com", "https://example.com"),
+            ("docs.new", "https://docs.new"),
+        ];
+        for (input, expected) in allowed {
+            let got = normalize_incognito_url(input).unwrap_or_else(|err| {
+                panic!("expected normalize_incognito_url to allow '{input}': {err}")
+            });
+            assert_eq!(got, expected, "unexpected incognito normalization for '{input}'");
+        }
+    }
+
+    #[test]
+    fn open_url_incognito_blocks_all_non_http_schemes_and_control_chars_before_launch() {
+        let blocked = [
+            "",
+            "   ",
+            "/etc/passwd",
+            "//evil.com",
+            "https://",
+            "http://",
+            "https:///etc/passwd",
+            "--incognito",
+            "file:///etc/passwd",
+            "file:///C:/Windows/win.ini",
+            "FILE:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ms-msdt:/id",
+            "search-ms:query=pass",
+            "cmd:/c calc",
+            "mailto:alice@example.com",
+            "MAILTO:alice@example.com",
+            "ms-settings:",
+            "ms-settings:privacy",
+            "x-apple.systempreferences:",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "chrome://settings",
+            "edge://settings",
+            "about:blank",
+            "ftp://example.com/file",
+            "traceengine://connect",
+            "https://example.com --user-data-dir=/tmp",
+            "https://example.com\n--evil",
+            "https://example.com\r\n",
+            "https://example.com\tfoo",
+            "https://example.com\0",
+            "\x1bhttps://example.com",
+        ];
+        for bad in blocked {
+            assert!(
+                normalize_incognito_url(bad).is_err(),
+                "expected normalize_incognito_url to reject {bad:?}"
+            );
+            assert!(
+                AppCatalog::open_url_incognito(bad).is_err(),
+                "expected open_url_incognito to reject {bad:?} before launching any browser"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_settings_deep_link_recognized_and_validated_for_launch_app() {
+        let cat = AppCatalog::default();
+        assert!(is_macos_settings_uri(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        ));
+        assert!(is_macos_settings_uri(
+            "X-APPLE.SYSTEMPREFERENCES:com.apple.preference.security?Privacy_Microphone"
+        ));
+        assert!(is_direct_launch_uri(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        ));
+        assert!(!is_macos_settings_uri("x-apple.other:foo"));
+        assert!(!is_direct_launch_uri("x-apple.other:foo"));
+
+        // Invalid x-apple.systempreferences: URIs must be rejected by launch_app before shell_execute
+        for bad in [
+            "x-apple.systempreferences:com.apple.preference.security bad",
+            "x-apple.systempreferences:com.apple.preference.security\nfoo",
+            "x-apple.systempreferences:com.apple.preference.security\0",
+            "x-apple.systempreferences:com.apple.preference.security;id",
+        ] {
+            assert!(
+                cat.launch_app(bad, None).is_err(),
+                "expected launch_app to reject malformed settings URI {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_shell_execute_builds_open_command_without_app_flag_for_urls_and_settings() {
+        let url_targets = [
+            "x-apple.systempreferences:",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "X-APPLE.SYSTEMPREFERENCES:com.apple.preference.security?Privacy_ScreenCapture",
+            "x-apple.systempreferences:com.apple.preference.notifications?id=com.buadive.app",
+            "https://example.com",
+            "https://linear.app",
+            "mailto:alice@example.com",
+            "traceengine://connect",
+        ];
+        for target in url_targets {
+            assert!(
+                platform::is_url_target(target),
+                "expected macOS shell_execute to recognize URL target {target:?}"
+            );
+            let cmd = platform::build_open_command(target, None);
+            let args: Vec<&str> = cmd
+                .get_args()
+                .map(|a| a.to_str().expect("utf8 arg"))
+                .collect();
+            assert_eq!(cmd.get_program(), "/usr/bin/open");
+            assert_eq!(
+                args,
+                vec![target],
+                "expected /usr/bin/open without -a for URL target {target:?}"
+            );
+        }
+
+        // Unrelated x-apple.* prefixes must NOT be treated as allowed URL targets
+        assert!(!platform::is_url_target("x-apple.other:foo"));
+
+        // App names and .app bundles still use `open -a`
+        let calc_cmd = platform::build_open_command("Calculator", None);
+        let calc_args: Vec<&str> = calc_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(calc_args, vec!["-a", "Calculator"]);
+
+        let finder_cmd =
+            platform::build_open_command("/System/Library/CoreServices/Finder.app", None);
+        let finder_args: Vec<&str> = finder_cmd
+            .get_args()
+            .map(|a| a.to_str().expect("utf8 arg"))
+            .collect();
+        assert_eq!(
+            finder_args,
+            vec!["-a", "/System/Library/CoreServices/Finder.app"]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_open_private_enforces_http_https_defense_in_depth() {
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "mailto:alice@example.com",
+            "ms-settings:privacy",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+            "https://example.com\n--evil",
+            "https://example.com --evil",
+        ] {
+            assert!(
+                platform::open_private(bad).is_err(),
+                "expected macOS open_private to reject {bad:?}"
+            );
         }
     }
 }

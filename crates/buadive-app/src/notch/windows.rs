@@ -341,7 +341,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         }
 
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, init_x, top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        sync_visibility(hwnd, shared.config.read().hide_notch);
+        sync_visibility(hwnd, { let cfg = shared.config.read(); cfg.hide_notch || cfg.speech_only_notch });
         add_tray_icon(hwnd);
         hwnd
     };
@@ -394,8 +394,13 @@ fn add_tray_icon(hwnd: HWND) {
             .unwrap_or_default(),
             ..Default::default()
         };
-        let tip = "BUA Dive · Click to toggle the mic · Right-click to open or quit";
-        for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
+        let lang = state_slot()
+            .lock()
+            .as_ref()
+            .map_or(UiLanguage::English, |st| st.shared.config.read().ui_language);
+        let tip = tr(lang, "BUA Dive · Click to toggle the mic · Right-click to open or quit");
+        let max_chars = nid.szTip.len().saturating_sub(1);
+        for (dst, src) in nid.szTip.iter_mut().take(max_chars).zip(tip.encode_utf16()) {
             *dst = src;
         }
         TRAY_READY.store(Shell_NotifyIconW(NIM_ADD, &nid).as_bool(), Ordering::Release);
@@ -415,9 +420,21 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
         let Ok(menu) = CreatePopupMenu() else {
             return Some(TrayCommand::Open);
         };
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), w!("Open BUA Dive"));
+        let lang = state_slot()
+            .lock()
+            .as_ref()
+            .map_or(UiLanguage::English, |st| st.shared.config.read().ui_language);
+        let open_w: Vec<u16> = tr(lang, "Open BUA Dive")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let quit_w: Vec<u16> = tr(lang, "Quit BUA Dive")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Open.id(), PCWSTR(open_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
+        let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), PCWSTR(quit_w.as_ptr()));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         // Windows only dismisses a tray menu on an outside click if its owner is in the foreground.
@@ -715,7 +732,7 @@ fn keep_notch_always_on_top(hwnd: HWND, force_redraw: bool) {
     let mut needs_redraw = force_redraw;
     let mut hide = false;
     if let Some(st) = state_slot().lock().as_mut() {
-        hide = st.shared.config.read().hide_notch;
+        hide = super::notch_hidden(st);
         needs_redraw |= update_display(st, &display);
     }
     // An action covering the whole work area temporarily suppresses the notch.

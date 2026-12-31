@@ -18,8 +18,10 @@ pub struct LocalLaunch {
 fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal)
         .or_else(|| buadive_core::arabic::command(goal))
+        .or_else(|| buadive_core::bengali::command(goal))
         .or_else(|| buadive_core::romanian::command(goal))
         .or_else(|| buadive_core::french::command(goal))
+        .or_else(|| buadive_core::chinese::command(goal))
         // Only acts when an installed program has this name.
         .or_else(|| buadive_core::french::program_name(goal).map(|name| format!("open {name}")))
     {
@@ -1727,6 +1729,60 @@ mod tests {
         for text in ["Ouvre le", "Ouvre le dossier", "Va sur"] {
             let half = buadive_core::SteerEvent::voice_partial(text, text, 2);
             assert!(early_launch(&half, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn chinese_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count().max(1));
+        for (text, tool, trailing) in [
+            ("帮我打开计算器。", "open_app", false),
+            ("打开下载文件夹。", "open_path", false),
+            ("往下滑。", "scroll", false),
+            ("滑到底部", "hotkey", false),
+            ("关闭标签页", "hotkey", false),
+            ("调大音量", "hotkey", false),
+            ("最小化窗口", "window_control", false),
+            ("回到 YouTube", "switch_tab", false),
+            ("在YouTube搜索 Rust 教程", "open_url", false),
+            ("打开谷歌搜索明天天气", "open_url", false),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        assert_eq!(
+            early_launch(&event("在YouTube搜索 Rust 教程"), None).unwrap().args["url"],
+            "https://www.youtube.com/results?search_query=Rust+%E6%95%99%E7%A8%8B"
+        );
+        for text in [
+            "画一个房子和一棵树",
+            "不要打开计算器",
+            "别关闭标签页",
+            "打开 https://example.com/path",
+        ] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
+        }
+        for text in ["打开", "帮我打开", "搜索"] {
+            let half = buadive_core::SteerEvent::voice_partial(text, text, 1);
+            assert!(early_launch(&half, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn bengali_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for (text, tool, trailing) in [
+            ("খোলো ক্যালকুলেটর।", "open_app", false),
+            ("খোলো ডাউনলোড ফোল্ডার।", "open_path", false),
+            ("স্ক্রল করো নিচে।", "scroll", false),
+            ("ট্যাব বন্ধ করো", "hotkey", false),
+            ("ফিরে যাও ইউটিউবে", "switch_tab", false),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        for text in ["একটা ঘর আঁকো", "খোলো ভিডিও ক্যাটদের নিয়ে", "খোলো না ক্যালকুলেটর"] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
         }
     }
 

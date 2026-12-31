@@ -115,6 +115,11 @@ pub(super) fn alias(query: &str) -> Option<&'static str> {
 }
 
 pub(super) fn open_private(normalized: &str) -> Result<Option<&'static str>> {
+    anyhow::ensure!(
+        (normalized.starts_with("https://") || normalized.starts_with("http://"))
+            && !normalized.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Expected safe http/https URL"
+    );
     let candidates: &[(&str, &[&str], &str)] = &[
         (
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",

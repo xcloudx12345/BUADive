@@ -23,8 +23,3 @@ windows = { workspace = true, features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_UI_Shell_PropertiesSystem",
 ] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-block2.workspace = true
-coreaudio-rs = { version = "0.11", default-features = false, features = ["audio_unit", "core_audio"] }
-objc2 = "0.6"
