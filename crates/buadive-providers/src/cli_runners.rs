@@ -432,6 +432,12 @@ pub async fn run_byok_turn(
             if byok.gemini_api_key.trim().is_empty() {
                 return Err(anyhow!("Gemini API key is empty — set it in Settings"));
             }
+            if crate::gemini_live::uses_live(&req.model, &byok.gemini_base_url) {
+                let (raw_text, thoughts) = crate::gemini_live::send(
+                    &byok.gemini_base_url, byok.gemini_api_key.trim(), req, &[], None,
+                ).await?;
+                return Ok(TurnResponse { raw_text, thoughts, elapsed_ms: started.elapsed().as_millis() as u64 });
+            }
             let base = if byok.gemini_base_url.trim().is_empty() {
                 "https://generativelanguage.googleapis.com"
             } else {
@@ -593,6 +599,15 @@ pub async fn test_byok_connection(
             let key = byok.gemini_api_key.trim();
             if key.is_empty() {
                 return Err(anyhow!("Enter a Gemini API key first"));
+            }
+            if crate::gemini_live::uses_live(model, &byok.gemini_base_url) {
+                let req = TurnRequest {
+                    model: model.trim().into(), system_prompt: "Return done with the text OK.".into(),
+                    prompt: "Test the connection. Return done with OK through buadive_plan.".into(),
+                    images: vec![], effort: ReasoningEffort::Low, codex_fast: false, new_session: true,
+                };
+                crate::gemini_live::send(&byok.gemini_base_url, key, &req, &[], None).await?;
+                return Ok(format!("Connected · {}ms (Gemini Live WebSocket · {})", started.elapsed().as_millis(), model.trim()));
             }
             let base = if byok.gemini_base_url.trim().is_empty() {
                 "https://generativelanguage.googleapis.com"
