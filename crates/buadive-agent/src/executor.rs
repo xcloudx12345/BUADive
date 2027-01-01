@@ -4664,6 +4664,25 @@ fn parse_annotation_args(
                 && [t.orig_left,t.orig_top,t.orig_width,t.orig_height,t.img_width,t.img_height].iter().all(|v| i64::from(*v).abs() <= 1_000_000))
                 .ok_or_else(|| anyhow!("screen/image annotations require an observed screenshot"))?)
         } else { None };
+        if !uia && legacy_image {
+            let tr = observed.unwrap();
+            let inside = |x: f64, y: f64| x >= 0. && y >= 0. && x <= f64::from(tr.img_width) && y <= f64::from(tr.img_height);
+            if let Some(rect) = obj.get("img_rect").or_else(|| obj.get("image_rect")).and_then(Value::as_array) {
+                if rect.len() != 4 || !rect.iter().all(Value::is_number)
+                    || !inside(rect[0].as_f64().unwrap_or(-1.),rect[1].as_f64().unwrap_or(-1.))
+                    || !inside(rect[2].as_f64().unwrap_or(-1.),rect[3].as_f64().unwrap_or(-1.)) {
+                    return Err(anyhow!("image rectangle extends outside observed capture"));
+                }
+            } else {
+                let x = obj.get("ix").and_then(Value::as_f64).unwrap_or(-1.);
+                let y = obj.get("iy").and_then(Value::as_f64).unwrap_or(-1.);
+                let w = obj.get("iw").or_else(|| obj.get("width")).or_else(|| obj.get("w")).and_then(Value::as_f64).unwrap_or(0.);
+                let h = obj.get("ih").or_else(|| obj.get("height")).or_else(|| obj.get("h")).and_then(Value::as_f64).unwrap_or(0.);
+                if w < 0. || h < 0. || !inside(x,y) || !inside(x+w,y+h) {
+                    return Err(anyhow!("image coordinates extend outside observed capture"));
+                }
+            }
+        }
         let mut parsed = parse_single_annotation(obj, last_snap, top_color, top_label, shot_tr)
             .ok_or_else(|| anyhow!("invalid annotation item or unresolved UIA target"))?;
         if !uia && image_space && !legacy_image {
@@ -6197,4 +6216,19 @@ fn annotation_batches_reject_invalid_items_and_outside_endpoints() {
         serde_json::json!({"type":"line","points":[[20,30],[9000,60]]}),
         serde_json::json!({"x":4294967316_i64,"y":30,"width":40,"height":20}),
     ] { assert!(parse_annotation_args(&args, Some(&snap), None).is_err()); }
+}
+
+#[test]
+fn legacy_image_annotations_reject_pixels_outside_capture_before_transforming() {
+    let tr = ShotTransform { orig_left: 1_000_000, orig_top: 0, orig_width: 1_000_000,
+        orig_height: 100, img_width: 1, img_height: 100 };
+    let args = serde_json::json!({"img_rect":[0,0,1_000_000,40]});
+    assert!(parse_annotation_args(&args, None, Some(tr)).is_err());
+    let ordinary = ShotTransform { orig_left:0, orig_top:0,orig_width:1600,
+        orig_height:900,img_width:800,img_height:450 };
+    for args in [
+        serde_json::json!({"ix":801,"iy":50}),
+        serde_json::json!({"img_rect":[-20,10,50,60]}),
+        serde_json::json!({"ix":700,"iy":50,"iw":200,"ih":20}),
+    ] { assert!(parse_annotation_args(&args,None,Some(ordinary)).is_err()); }
 }
