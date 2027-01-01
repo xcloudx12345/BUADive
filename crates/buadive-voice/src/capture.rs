@@ -39,6 +39,8 @@ pub struct VoiceUiState {
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
+    /// Counts finished model loads, so a UI that polls sees a reload even when it ended as before.
+    pub revision: u64,
 }
 
 enum VoiceCmd {
@@ -325,7 +327,7 @@ fn run_with_config(
     if cfg.enabled {
         match TranscribeEngine::load_for_voice(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                let label = format!("{} ({} {})", eng.model_label(), eng.backend_name(), eng.version());
                 tracing::info!("Local STT ready: {}", label);
                 active_backend_label = label.clone();
                 let mut st = ui.write();
@@ -348,10 +350,14 @@ fn run_with_config(
         }
     } else {
         let mut st = ui.write();
+        // No model is loaded now, so the Voice button must lead to Settings, not do nothing.
+        st.ready = false;
+        st.last_error = None;
         st.unloaded_idle = false;
         st.reloading = false;
         st.backend_label = "Voice disabled in settings".into();
     }
+    ui.write().revision += 1;
 
     let mut steerer = IncrementalWordSteerer::new(cfg.steer_word_stride);
     let mut vad: Option<VadEngine> = Some(VadEngine::load_or_fallback(
@@ -391,7 +397,7 @@ fn run_with_config(
                 }
                 match TranscribeEngine::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        let label = format!("{} ({} {})", eng.model_label(), eng.backend_name(), eng.version());
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
@@ -1838,4 +1844,34 @@ pub fn probe_microphone(duration_ms: u64) -> Result<String> {
         voiced_frames,
         total_frames
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn every_finished_load_bumps_the_revision() {
+    let broken = VoiceConfig {
+        stt_model_path: "missing.gguf".into(),
+        vad_model_path: "missing".into(),
+        ..VoiceConfig::default()
+    };
+    let voice = VoiceEngine::start(broken.clone(), SteeringHub::new());
+    let after = |loads| {
+        for _ in 0..500 {
+            let state = voice.ui_state();
+            if state.revision >= loads {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("load {loads} never finished");
+    };
+    assert!(after(1).last_error.is_some());
+    // A reload that fails the same way again must still be visible (#97).
+    voice.reload(broken.clone());
+    assert!(after(2).last_error.is_some());
+    voice.reload(VoiceConfig { enabled: false, ..broken });
+    let disabled = after(3);
+    assert!(!disabled.ready && disabled.last_error.is_none());
+    assert_eq!(disabled.backend_label, "Voice disabled in settings");
+    voice.shutdown();
 }

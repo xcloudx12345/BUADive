@@ -25,6 +25,8 @@ jobs:
           persist-credentials: false
       - name: Test workspace
         run: cargo test --locked --workspace
+      - name: Verify optional GIPFormer voice pack
+        run: cargo test --locked -p buadive-app verify_gipformer_pack -- --ignored --nocapture
       - name: Render Windows previews
         shell: pwsh
         continue-on-error: true

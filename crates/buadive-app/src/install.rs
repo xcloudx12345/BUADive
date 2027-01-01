@@ -8,6 +8,8 @@
 //! - Verifies full SHA-256 digest before atomic replace and skips already-verified files on disk.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod piper;
+#[cfg(windows)]
+pub mod gipformer;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use buadive_core::{SpeechModel, VoiceConfig, paths::{ONNX_LIB, TRANSCRIBE_LIB}};
@@ -109,6 +111,8 @@ const RUNTIME: [PinnedFile; 3] = [
 
 fn model_file(model: SpeechModel) -> Option<PinnedFile> {
     Some(match model {
+        #[cfg(windows)]
+        SpeechModel::Gipformer => return None,
         #[cfg(windows)]
         SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => return None,
         SpeechModel::Cohere2Nano => (
@@ -679,6 +683,8 @@ pub async fn download_ultra_fast_packs(progress: impl FnMut(DownloadProgress) + 
 
 /// Download size in MiB, with or without the speech runtime.
 pub fn download_mb(model: SpeechModel, runtime_ready: bool) -> u64 {
+    #[cfg(windows)]
+    if model.is_gipformer() { return gipformer::download_mb(); }
     let runtime = if runtime_ready { 0 } else { RUNTIME.iter().map(|f| f.2).sum() };
     (model_file(model).map_or(0, |f| f.2) + runtime) >> 20
 }
@@ -701,6 +707,9 @@ pub fn models_folder() -> Result<PathBuf> {
 pub fn configure(cfg: &mut VoiceConfig, dir: &Path, model: SpeechModel) {
     cfg.enabled = true;
     cfg.transcribe_dll_path = dir.join(TRANSCRIBE_LIB).to_string_lossy().into_owned();
+    if model.is_gipformer() {
+        cfg.transcribe_dll_path = dir.join("sherpa-onnx-c-api.dll").to_string_lossy().into_owned();
+    }
     cfg.stt_model_path = dir.join(model.file_name()).to_string_lossy().into_owned();
     cfg.vad_model_path = dir.join("silero_vad.onnx").to_string_lossy().into_owned();
 }
@@ -918,6 +927,10 @@ fn verify_existing_pack() -> Result<()> {
 #[test]
 fn every_direct_speech_download_is_pinned() {
     for model in SpeechModel::ALL {
+        if model.is_gipformer() {
+            assert!(model_file(model).is_none());
+            continue;
+        }
         if model.vietnamese_enhanced() {
             assert!(model_file(model).is_none());
             assert_eq!(SpeechModel::from_path(model.file_name()), model);

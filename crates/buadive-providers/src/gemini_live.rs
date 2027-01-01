@@ -129,6 +129,14 @@ mod tests {
     }
 
     #[test]
+    fn live_transport_keeps_its_future_off_the_windows_main_stack() {
+        let req = request("gemini-4-live");
+        let future = send("", "fixture-key", &req, &[], None);
+        assert!(std::mem::size_of_val(&future) <= 64,
+            "The Live transport must not inflate every provider's planner stack frame");
+    }
+
+    #[test]
     fn live_models_use_websockets_and_custom_rest_adapters_stay_on_rest() {
         for model in ["gemini-4-live", "gemini-3.8-live", "models/gemini-2.5-flash-native-audio-preview"] {
             assert!(uses_live(model, ""));
@@ -287,10 +295,13 @@ mod tests {
     }
 }
 
-pub(crate) async fn send(
-    base: &str, key: &str, req: &TurnRequest, history: &[(String, String)],
-    delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
-) -> Result<(String, String)> {
+pub(crate) fn send<'a>(
+    base: &'a str, key: &'a str, req: &'a TurnRequest, history: &'a [(String, String)],
+    delta_tx: Option<&'a mpsc::UnboundedSender<TurnDelta>>,
+) -> futures_util::future::BoxFuture<'a, Result<(String, String)>> {
+    // Keep the WebSocket state machine off the Windows main stack, including when
+    // a different BYOK provider is selected in the enclosing planner future.
+    Box::pin(async move {
     ensure!(!key.trim().is_empty(), "Gemini API key is empty — set it in Settings");
     let result = tokio::time::timeout(Duration::from_secs(60), async {
         let url = endpoint(base, key)?;
@@ -343,4 +354,5 @@ pub(crate) async fn send(
     }).await.context("Gemini Live did not return a plan within 60 seconds");
     // WebSocket handshake errors can include the query string. Never retain their source chain.
     result.and_then(|r| r).map_err(|e| anyhow!("{}", format!("{e:#}").replace(key, "[REDACTED]")))
+    })
 }

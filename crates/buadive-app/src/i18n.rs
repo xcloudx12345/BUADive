@@ -66,7 +66,7 @@ pub fn speech_display_name(lang: UiLanguage, model: SpeechModel) -> &'static str
         UiLanguage::English => model.display_name(),
         UiLanguage::ChineseSimplified => match model {
             #[cfg(windows)]
-            SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
+            SpeechModel::Gipformer | SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
             SpeechModel::Cohere2Q6 => "Cohere Transcribe 2（完整版 Q6）",
             SpeechModel::Cohere2Q8 => "Cohere Transcribe 2（完整版 Q8）",
             SpeechModel::Cohere2Nano => "Cohere Transcribe 2 Nano（含中文·14语）",
@@ -88,7 +88,7 @@ pub fn speech_language_summary(lang: UiLanguage, model: SpeechModel) -> &'static
         UiLanguage::English => model.language_summary(),
         UiLanguage::ChineseSimplified => match model {
             #[cfg(windows)]
-            SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
+            SpeechModel::Gipformer | SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
             SpeechModel::Cohere2Nano | SpeechModel::Cohere2Q6 | SpeechModel::Cohere2Q8 => {
                 "含中文等 14 种语言"
             }
@@ -108,7 +108,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
     match lang {
         UiLanguage::English => match model {
             #[cfg(windows)]
-            SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
+            SpeechModel::Gipformer | SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
             SpeechModel::Cohere2Q6 => "Full model, smaller download than Q8",
             SpeechModel::Cohere2Q8 => "Full model, requires more memory",
             SpeechModel::Cohere2Nano => "Recommended main model · 14 languages, runs locally",
@@ -127,7 +127,7 @@ pub fn speech_help(lang: UiLanguage, model: SpeechModel) -> &'static str {
         },
         UiLanguage::ChineseSimplified => match model {
             #[cfg(windows)]
-            SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
+            SpeechModel::Gipformer | SpeechModel::CohereNanoVi | SpeechModel::QwenAsrVi => model.display_name(),
             SpeechModel::Cohere2Q6 => "完整版模型，下载体积比 Q8 更小",
             SpeechModel::Cohere2Q8 => "完整版模型，需要更多内存",
             SpeechModel::Cohere2Nano => "推荐主力模型 · 支持含中文在内的 14 种语言，本地离线运行",

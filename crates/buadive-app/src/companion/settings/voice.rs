@@ -82,6 +82,9 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     .build(k, overlays);
     let voice_card = section_card(tr(lang, "Speech recognition"), col().w_full().gap(12.)
             .child(legacy_speech)
+            .children(s.speech_model.is_gipformer().then(|| field_label(
+                "GIPFormer 1.5 · Nhận giọng nói tiếng Việt trực tiếp trên máy (ONNX INT8). Giấy phép CC BY-NC 4.0 chỉ cho phép sử dụng phi thương mại."
+            )))
             .child(super::super::welcome::speech_options(
                 s, k, "seg-speech-model", stack,
                 SpeechModel::PRIMARY.into_iter().filter(|m| !m.vietnamese_enhanced()),

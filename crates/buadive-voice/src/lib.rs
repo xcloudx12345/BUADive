@@ -22,6 +22,8 @@ pub use corrector::{ContextSpeechCorrector, CorrectionContext, CorrectionOutcome
 #[cfg(target_os = "macos")]
 pub use echo::{microphone_access, show_microphone_modes};
 pub use ffi::TranscribeEngine;
+#[cfg(windows)]
+mod gipformer;
 pub use resampler::Resampler16k;
 pub use ring::{AudioRingBuffer, TimestampedFrame};
 pub use silero::{SileroVad, VadEngine};

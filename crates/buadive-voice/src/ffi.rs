@@ -456,7 +456,7 @@ fn join_clauses(left: &str, right: &str) -> String {
 
 /// Safe Rust wrapper around native `transcribe.dll` for local streaming ASR
 /// (Moonshine Medium Streaming, Nemotron 3.5 Streaming, Parakeet, etc.).
-pub struct TranscribeEngine {
+struct CppEngine {
     _lib: Library,
     session: *mut c_void,
     version: String,
@@ -485,9 +485,9 @@ pub struct TranscribeEngine {
 }
 
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
-unsafe impl Send for TranscribeEngine {}
+unsafe impl Send for CppEngine {}
 
-impl TranscribeEngine {
+impl CppEngine {
     pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
         let mut engine = Self::load(
             Path::new(&cfg.transcribe_dll_path),
@@ -961,13 +961,120 @@ impl TranscribeEngine {
     }
 }
 
-impl Drop for TranscribeEngine {
+impl Drop for CppEngine {
     fn drop(&mut self) {
         if !self.session.is_null() {
             unsafe {
                 (self.fn_close)(self.session);
             }
             self.session = std::ptr::null_mut();
+        }
+    }
+}
+
+enum Backend {
+    Transcribe(CppEngine),
+    #[cfg(windows)]
+    Gipformer(crate::gipformer::GipformerEngine),
+}
+
+/// Local speech recognition with a model-specific native runtime.
+pub struct TranscribeEngine { backend: Backend }
+
+impl TranscribeEngine {
+    pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
+        #[cfg(windows)]
+        if buadive_core::SpeechModel::from_path(&cfg.stt_model_path).is_gipformer() {
+            return Self::load(Path::new(&cfg.transcribe_dll_path), Path::new(&cfg.stt_model_path), cfg.n_threads, false);
+        }
+        Ok(Self { backend: Backend::Transcribe(CppEngine::load_for_voice(cfg)?) })
+    }
+
+    pub fn load(dll: &Path, model: &Path, threads: i32, vulkan: bool) -> Result<Self> {
+        #[cfg(windows)]
+        if buadive_core::SpeechModel::from_path(&model.to_string_lossy()).is_gipformer() {
+            return Ok(Self { backend: Backend::Gipformer(crate::gipformer::GipformerEngine::load(model, threads)?) });
+        }
+        Ok(Self { backend: Backend::Transcribe(CppEngine::load(dll, model, threads, vulkan)?) })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            Backend::Transcribe(_) => "transcribe.cpp",
+            #[cfg(windows)]
+            Backend::Gipformer(_) => "sherpa-onnx",
+        }
+    }
+
+    pub fn version(&self) -> &str {
+        match &self.backend {
+            Backend::Transcribe(e) => e.version(),
+            #[cfg(windows)]
+            Backend::Gipformer(_) => crate::gipformer::RUNTIME_VERSION,
+        }
+    }
+
+    pub fn model_label(&self) -> &str {
+        match &self.backend {
+            Backend::Transcribe(e) => e.model_label(),
+            #[cfg(windows)]
+            Backend::Gipformer(_) => "GIPFormer 1.5 Streaming INT8 · Tiếng Việt",
+        }
+    }
+
+    pub fn allows_fuzzy_names(&self) -> bool {
+        match &self.backend {
+            Backend::Transcribe(e) => e.allows_fuzzy_names(),
+            #[cfg(windows)]
+            Backend::Gipformer(_) => false,
+        }
+    }
+
+    pub fn begin_stream(&mut self) -> Result<()> {
+        match &mut self.backend {
+            Backend::Transcribe(e) => e.begin_stream(),
+            #[cfg(windows)]
+            Backend::Gipformer(e) => e.begin_stream(),
+        }
+    }
+
+    pub fn feed(&mut self, samples: &[f32]) -> Result<String> {
+        match &mut self.backend {
+            Backend::Transcribe(e) => e.feed(samples),
+            #[cfg(windows)]
+            Backend::Gipformer(e) => e.feed(samples),
+        }
+    }
+
+    pub fn feed_voiced(&mut self, samples: &[f32], voiced: bool) -> Result<String> {
+        match &mut self.backend {
+            Backend::Transcribe(e) => e.feed_voiced(samples, voiced),
+            #[cfg(windows)]
+            Backend::Gipformer(e) => e.feed(samples),
+        }
+    }
+
+    pub fn finalize(&mut self) -> Result<String> {
+        match &mut self.backend {
+            Backend::Transcribe(e) => e.finalize(),
+            #[cfg(windows)]
+            Backend::Gipformer(e) => e.finalize(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        match &mut self.backend {
+            Backend::Transcribe(e) => e.reset(),
+            #[cfg(windows)]
+            Backend::Gipformer(e) => e.reset(),
+        }
+    }
+
+    pub fn current_text(&self) -> Result<String> {
+        match &self.backend {
+            Backend::Transcribe(e) => e.current_text(),
+            #[cfg(windows)]
+            Backend::Gipformer(e) => e.current_text(),
         }
     }
 }
@@ -1024,7 +1131,7 @@ mod tests {
     fn indic_flex_native_decoder_smoke() {
         let dll = std::env::var_os("BUADIVE_TEST_TRANSCRIBE").unwrap();
         let model = std::env::var_os("BUADIVE_TEST_INDIC").unwrap();
-        let mut engine = TranscribeEngine::load(Path::new(&dll), Path::new(&model), 4, false).unwrap();
+        let mut engine = CppEngine::load(Path::new(&dll), Path::new(&model), 4, false).unwrap();
         assert_eq!(engine.model_family, SttModelFamily::IndicFlexBengali);
         assert!(engine.uses_windowed_run());
         engine.run_oneshot(&vec![0.0; 16_000]).unwrap();

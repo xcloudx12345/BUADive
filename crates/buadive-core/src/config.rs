@@ -434,6 +434,8 @@ impl Default for VoiceConfig {
 /// Speech models offered in Settings. The configured `stt_model_path` decides which one is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpeechModel {
+    #[cfg(windows)]
+    Gipformer,
     #[default]
     Cohere2Nano,
     Cohere2Q6,
@@ -453,7 +455,9 @@ pub enum SpeechModel {
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 11 + 2 * cfg!(windows) as usize] = [
+    pub const ALL: [Self; 11 + 3 * cfg!(windows) as usize] = [
+        #[cfg(windows)]
+        Self::Gipformer,
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -471,7 +475,9 @@ impl SpeechModel {
         Self::QwenAsrVi,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 10 + 2 * cfg!(windows) as usize] = [
+    pub const PRIMARY: [Self; 10 + 3 * cfg!(windows) as usize] = [
+        #[cfg(windows)]
+        Self::Gipformer,
         Self::Cohere2Nano,
         Self::Cohere2Q6,
         Self::Cohere2Q8,
@@ -497,7 +503,7 @@ impl SpeechModel {
     pub fn from_path(path: &str) -> Self {
         let name = path.rsplit(['\\', '/']).next().unwrap_or(path).to_ascii_lowercase();
         #[cfg(windows)]
-        for model in [Self::CohereNanoVi, Self::QwenAsrVi] {
+        for model in [Self::Gipformer, Self::CohereNanoVi, Self::QwenAsrVi] {
             if name.eq_ignore_ascii_case(model.file_name()) { return model; }
         }
         if name.eq_ignore_ascii_case(Self::WhisperUrdu.file_name()) {
@@ -530,6 +536,8 @@ impl SpeechModel {
     pub fn label(self) -> &'static str {
         match self {
             #[cfg(windows)]
+            Self::Gipformer => "GIPFormer 1.5 Streaming",
+            #[cfg(windows)]
             Self::CohereNanoVi => "AGUSR Cohere Nano VI",
             #[cfg(windows)]
             Self::QwenAsrVi => "Qwen3-ASR Enhanced VI",
@@ -549,6 +557,8 @@ impl SpeechModel {
     pub fn language_summary(self) -> &'static str {
         match self {
             #[cfg(windows)]
+            Self::Gipformer => "Vietnamese",
+            #[cfg(windows)]
             Self::CohereNanoVi => "Vietnamese + English",
             #[cfg(windows)]
             Self::QwenAsrVi => "Vietnamese + English",
@@ -565,6 +575,8 @@ impl SpeechModel {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::Gipformer => "GIPFormer 1.5 (Tiếng Việt · INT8)",
             #[cfg(windows)]
             Self::CohereNanoVi => "Cohere 2 Nano · Việt Enhanced",
             #[cfg(windows)]
@@ -586,6 +598,8 @@ impl SpeechModel {
     pub fn languages(self) -> &'static str {
         match self {
             #[cfg(windows)]
+            Self::Gipformer => "GIPFormer (VI)",
+            #[cfg(windows)]
             Self::CohereNanoVi => "AGUSR Cohere VI",
             #[cfg(windows)]
             Self::QwenAsrVi => "hynt Qwen3 VI",
@@ -606,6 +620,8 @@ impl SpeechModel {
     pub fn quant_label(self) -> &'static str {
         match self {
             #[cfg(windows)]
+            Self::Gipformer => "ONNX INT8",
+            #[cfg(windows)]
             Self::CohereNanoVi => "BF16",
             #[cfg(windows)]
             Self::QwenAsrVi => "BF16",
@@ -618,6 +634,8 @@ impl SpeechModel {
 
     pub fn file_name(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::Gipformer => "gipformer1.5-streaming.encoder.int8.onnx",
             #[cfg(windows)]
             Self::CohereNanoVi => "cohere-transcribe-2.0-nano-AGUSR-vi-en-BF16.gguf",
             #[cfg(windows)]
@@ -643,7 +661,21 @@ impl SpeechModel {
         { false }
     }
 
+    pub fn is_gipformer(self) -> bool {
+        #[cfg(windows)]
+        { self == Self::Gipformer }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     pub fn installed_path(self) -> Option<String> {
+        if self.is_gipformer() {
+            let dir = crate::paths::local_data_root()?.join("BUADive-Computer").join("voice-gipformer-1.5");
+            return [self.file_name(), "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt",
+                "sherpa-onnx-c-api.dll", "onnxruntime.dll", "silero_vad.onnx"]
+                .iter().all(|name| dir.join(name).is_file())
+                .then(|| dir.join(self.file_name()).to_string_lossy().into_owned());
+        }
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
@@ -1490,6 +1522,18 @@ mod tests {
             SpeechModel::from_path("nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf"),
             SpeechModel::Cohere2Nano
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gipformer_is_an_optional_vietnamese_onnx_voice_model() {
+        let model = SpeechModel::Gipformer;
+        assert!(SpeechModel::PRIMARY.contains(&model));
+        assert!(model.is_gipformer());
+        assert!(!model.vietnamese_enhanced());
+        assert!(model.file_name().ends_with(".onnx"));
+        assert_eq!(model.quant_label(), "ONNX INT8");
+        assert_eq!(SpeechModel::default(), SpeechModel::Cohere2Nano);
     }
 
     #[test]
