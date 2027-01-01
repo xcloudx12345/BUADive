@@ -1112,6 +1112,22 @@ fn folded_header_keeps_questions_and_active_edits_open() {
     assert!(waiting_for_reply(&notch_status(live, true)));
 }
 
+fn reply_surfaces(answers: bool, bubbles: bool, positioned: bool, asking: bool) -> (bool, bool) {
+    let caption = !asking && (answers || (bubbles && positioned));
+    (caption, !asking && bubbles && !caption)
+}
+
+#[test]
+fn positioned_replies_use_one_surface_and_questions_stay_in_the_notch() {
+    for (answers,bubbles,positioned,asking,want) in [
+        (true,true,false,false,(true,false)),
+        (false,true,true,false,(true,false)),
+        (false,true,false,false,(false,true)),
+        (true,true,true,true,(false,false)),
+        (false,false,true,false,(false,false)),
+    ] { assert_eq!(reply_surfaces(answers,bubbles,positioned,asking),want); }
+}
+
 fn tick_notch_animation(hwnd: Window) {
     let snapshot = {
         let mut guard = state_slot().lock();
@@ -1122,9 +1138,11 @@ fn tick_notch_animation(hwnd: Window) {
         let live = st.shared.harness.status();
         let on_screen = st.shared.config.read().shows_answers_on_screen();
         let asking = waiting_for_reply(&live);
-        update_caption(st, &live, on_screen && !asking);
-        if st.shared.config.read().reply_bubbles {
-            let status = st.shared.harness.status();
+        let bubbles = st.shared.config.read().reply_bubbles;
+        let (caption, history) = reply_surfaces(on_screen, bubbles, live.reply_at.is_some(), asking);
+        update_caption(st, &live, caption);
+        if history {
+            let status = &live;
             if let Some(at) = status.output_updated_at {
                 if st.bubble != Some(at) && !status.output_quiet {
                     st.bubble = Some(at);

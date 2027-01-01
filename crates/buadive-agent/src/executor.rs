@@ -2384,30 +2384,10 @@ impl ToolExecutor {
                                 if let Some(((gx, gy), _ms, _zoomed)) =
                                     ground_visual_foveated(vis_desc, win_rect).await
                                 {
-                                    let top_color = args
-                                        .get("color")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.to_string())
-                                        .or_else(|| Some("cyan".to_string()));
-                                    let lbl = args
-                                        .get("label")
-                                        .or_else(|| args.get("text"))
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| vis_desc.to_string());
-                                    vec![AnnotationItem::Box {
-                                        x: gx - 56,
-                                        y: gy - 20,
-                                        width: 112,
-                                        height: 40,
-                                        color: top_color,
-                                        label: Some(lbl),
-                                        fill_alpha: args
-                                            .get("fill_alpha")
-                                            .and_then(|v| v.as_u64())
-                                            .map(|v| v as u8),
-                                    }]
+                                    parse_annotation_args(
+                                        &visual_annotation_args(args, (gx, gy), vis_desc),
+                                        snap_for_parse, None,
+                                    )?
                                 } else {
                                     return Err(parse_err);
                                 }
@@ -4422,7 +4402,7 @@ fn parse_single_annotation(
                 (!node.name.is_empty()).then(|| node.name.clone())
             });
             let mut out = Vec::new();
-            if kind == "circle" || kind == "oval" {
+            if matches!(kind.as_str(), "circle" | "oval" | "ellipse") {
                 out.push(AnnotationItem::Circle {
                     cx: x + w / 2,
                     cy: y + h / 2,
@@ -4430,6 +4410,16 @@ fn parse_single_annotation(
                     ry: Some((h / 2).max(14)),
                     color: color.clone(),
                     label: lbl,
+                });
+            } else if kind == "arrow" {
+                out.push(AnnotationItem::Arrow {
+                    from_x: x - 68, from_y: y + h / 2,
+                    to_x: x + w / 2, to_y: y + h / 2,
+                    color: color.clone(), label: lbl,
+                });
+            } else if matches!(kind.as_str(), "label" | "text" | "callout") {
+                out.push(AnnotationItem::Label {
+                    x, y, text: lbl.unwrap_or_default(), color: color.clone(),
                 });
             } else {
                 out.push(AnnotationItem::Box {
@@ -4589,61 +4579,140 @@ fn parse_single_annotation(
     }
 }
 
+/// All geometric anchors, including both ends of arrows and every line point.
+/// Grounded local vision provides a point, so use a compact mark around it.
+fn visual_annotation_args(args: &Value, (x,y): (i32,i32), target: &str) -> Value {
+    let mut out = serde_json::json!({"type":"box", "x":x-56, "y":y-20, "width":112, "height":40,
+        "color":args.get("color").and_then(Value::as_str).unwrap_or("cyan"),
+        "label":args.get("label").or_else(|| args.get("text")).and_then(Value::as_str).unwrap_or(target)});
+    let kind = args.get("type").or_else(|| args.get("shape")).and_then(Value::as_str).unwrap_or("box").to_ascii_lowercase();
+    match kind.as_str() {
+        "arrow" => { out["type"] = "arrow".into(); out["from_x"] = (x-96).into(); out["from_y"] = y.into(); out["to_x"] = x.into(); out["to_y"] = y.into(); }
+        "circle" | "oval" | "ellipse" => { out["type"] = "circle".into(); out["cx"] = x.into(); out["cy"] = y.into(); out["rx"] = 56.into(); out["ry"] = 20.into(); }
+        "label" | "text" | "callout" => { out["type"] = "label".into(); }
+        _ => {}
+    }
+    out
+}
+
+fn annotation_anchors(item: &AnnotationItem) -> Vec<(i64, i64)> {
+    match item {
+        AnnotationItem::Box { x, y, width, height, .. } => vec![
+            (i64::from(*x), i64::from(*y)),
+            (i64::from(*x) + i64::from(*width), i64::from(*y) + i64::from(*height)),
+        ],
+        AnnotationItem::Circle { cx, cy, rx, ry, .. } => {
+            let (x,y,rx,ry) = (i64::from(*cx), i64::from(*cy), i64::from(*rx).abs(), i64::from(ry.unwrap_or(*rx)).abs());
+            vec![(x-rx,y-ry), (x+rx,y+ry)]
+        }
+        AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } =>
+            vec![(i64::from(*from_x),i64::from(*from_y)), (i64::from(*to_x),i64::from(*to_y))],
+        AnnotationItem::Line { points, .. } => points.iter().map(|(x,y)| (i64::from(*x),i64::from(*y))).collect(),
+        AnnotationItem::Label { x, y, .. } => vec![(i64::from(*x),i64::from(*y))],
+    }
+}
+
+fn transform_annotation(item: &mut AnnotationItem, tr: ShotTransform) {
+    let sx = f64::from(tr.orig_width) / f64::from(tr.img_width);
+    let sy = f64::from(tr.orig_height) / f64::from(tr.img_height);
+    let point = |x: &mut i32, y: &mut i32| { (*x, *y) = tr.to_screen_point(f64::from(*x), f64::from(*y)); };
+    match item {
+        AnnotationItem::Box { x, y, width, height, .. } => {
+            point(x,y);
+            *width = (f64::from(*width) * sx).round() as i32;
+            *height = (f64::from(*height) * sy).round() as i32;
+        }
+        AnnotationItem::Circle { cx, cy, rx, ry, .. } => {
+            point(cx,cy);
+            *ry = Some((f64::from(ry.unwrap_or(*rx)) * sy).round() as i32);
+            *rx = (f64::from(*rx) * sx).round() as i32;
+        }
+        AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } => { point(from_x,from_y); point(to_x,to_y); }
+        AnnotationItem::Line { points, .. } => { for (x,y) in points { point(x,y); } }
+        AnnotationItem::Label { x, y, .. } => point(x,y),
+    }
+}
+
 fn parse_annotation_args(
     args: &Value,
     last_snap: Option<&UiSnapshot>,
     shot_tr: Option<ShotTransform>,
 ) -> Result<Vec<AnnotationItem>> {
+    let top_color = args.get("color").and_then(Value::as_str);
+    let top_label = args.get("label").or_else(|| args.get("text")).and_then(Value::as_str);
+    let entries: Vec<&Value> = args.get("items").and_then(Value::as_array)
+        .map_or_else(|| vec![args], |items| items.iter().collect());
+    if entries.is_empty() || entries.len() > 256 { return Err(anyhow!("annotate_screen needs 1..256 items")); }
     let mut out = Vec::new();
-    let explicit_coords_used = args.get("id").is_none() && args.get("name").is_none();
-    let top_color = args.get("color").and_then(|v| v.as_str());
-    let top_label = args
-        .get("label")
-        .or_else(|| args.get("text"))
-        .and_then(|v| v.as_str());
-    if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
-        for item in items {
-            if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label, shot_tr) {
-                out.extend(parsed);
+    for obj in entries {
+        // Reject large integers before the legacy parser's coordinate casts and additions.
+        fn safe_numbers(v: &Value) -> bool {
+            match v {
+                Value::Number(n) => n.as_f64().is_some_and(|n| n.is_finite() && n.abs() <= 1_000_000.),
+                Value::Array(a) => a.len() <= 4096 && a.iter().all(safe_numbers),
+                Value::Object(o) => o.iter().all(|(k,v)| k == "duration_ms" || safe_numbers(v)),
+                _ => true,
             }
         }
-    } else if let Some(parsed) = parse_single_annotation(args, last_snap, None, None, shot_tr) {
-        out.extend(parsed);
-    }
-    if out.is_empty() {
-        return Err(anyhow!(
-            "annotate_screen requires 'id'/'name' (UIA target), explicit box/circle/arrow/line/label args, or 'items' array"
-        ));
-    }
-    // Catch unconverted 480p/360p screenshot pixel coords on multi-monitor setups (e.g. y=55 when
-    // active window is on an upper monitor at y=-2171..-61) so highlights ALWAYS land on the target!
-    if explicit_coords_used {
-        if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
-            let margin = 140;
-            for item in &out {
-                let pt = match item {
-                    AnnotationItem::Box { x, y, width, height, .. } => (*x + *width / 2, *y + *height / 2),
-                    AnnotationItem::Circle { cx, cy, .. } => (*cx, *cy),
-                    AnnotationItem::Label { x, y, .. } => (*x, *y),
-                    AnnotationItem::Arrow { to_x, to_y, .. } => (*to_x, *to_y),
-                    AnnotationItem::Line { points, .. } => points.first().copied().unwrap_or((win.left, win.top)),
-                };
-                let dropped_y_sign = win.bottom < 0 && pt.1 > 0;
-                let dropped_x_sign = win.right < 0 && pt.0 > 0;
-                if dropped_y_sign
-                    || dropped_x_sign
-                    || pt.0 < win.left - margin
-                    || pt.0 > win.right + margin
-                    || pt.1 < win.top - margin
-                    || pt.1 > win.bottom + margin
-                {
-                    return Err(anyhow!(
-                        "annotate_screen coord ({},{}) is outside active window [{},{}..{},{}] — convert screenshot (ix,iy) pixels to real screen coords using the screenshot formula (or pass UIA id/name)!",
-                        pt.0, pt.1, win.left, win.top, win.right, win.bottom
-                    ));
+        if !safe_numbers(obj) { return Err(anyhow!("annotation coordinates exceed supported bounds")); }
+        let uia = obj.get("id").is_some() || obj.get("name").is_some();
+        let screen_scope = obj.get("scope").or_else(|| args.get("scope")).and_then(Value::as_str) == Some("screen");
+        let image_space = obj.get("coordinate_space").or_else(|| args.get("coordinate_space")).and_then(Value::as_str) == Some("image");
+        let legacy_image = obj.get("img_rect").or_else(|| obj.get("image_rect")).or_else(|| obj.get("ix")).is_some();
+        let observed = if screen_scope || (!uia && (image_space || legacy_image)) {
+            Some(shot_tr.filter(|t| t.orig_width > 0 && t.orig_height > 0 && t.img_width > 0 && t.img_height > 0
+                && [t.orig_left,t.orig_top,t.orig_width,t.orig_height,t.img_width,t.img_height].iter().all(|v| i64::from(*v).abs() <= 1_000_000))
+                .ok_or_else(|| anyhow!("screen/image annotations require an observed screenshot"))?)
+        } else { None };
+        if !uia && legacy_image {
+            let tr = observed.unwrap();
+            let inside = |x: f64, y: f64| x >= 0. && y >= 0. && x <= f64::from(tr.img_width) && y <= f64::from(tr.img_height);
+            if let Some(rect) = obj.get("img_rect").or_else(|| obj.get("image_rect")).and_then(Value::as_array) {
+                if rect.len() != 4 || !rect.iter().all(Value::is_number)
+                    || !inside(rect[0].as_f64().unwrap_or(-1.),rect[1].as_f64().unwrap_or(-1.))
+                    || !inside(rect[2].as_f64().unwrap_or(-1.),rect[3].as_f64().unwrap_or(-1.)) {
+                    return Err(anyhow!("image rectangle extends outside observed capture"));
+                }
+            } else {
+                let x = obj.get("ix").and_then(Value::as_f64).unwrap_or(-1.);
+                let y = obj.get("iy").and_then(Value::as_f64).unwrap_or(-1.);
+                let w = obj.get("iw").or_else(|| obj.get("width")).or_else(|| obj.get("w")).and_then(Value::as_f64).unwrap_or(0.);
+                let h = obj.get("ih").or_else(|| obj.get("height")).or_else(|| obj.get("h")).and_then(Value::as_f64).unwrap_or(0.);
+                if w < 0. || h < 0. || !inside(x,y) || !inside(x+w,y+h) {
+                    return Err(anyhow!("image coordinates extend outside observed capture"));
                 }
             }
         }
+        let mut parsed = parse_single_annotation(obj, last_snap, top_color, top_label, shot_tr)
+            .ok_or_else(|| anyhow!("invalid annotation item or unresolved UIA target"))?;
+        if !uia && image_space && !legacy_image {
+            let tr = observed.unwrap();
+            // Check image-space extents before multiplying them into physical coordinates.
+            for item in &parsed {
+                if annotation_anchors(item).iter().any(|(x,y)| *x < 0 || *y < 0 || *x > i64::from(tr.img_width) || *y > i64::from(tr.img_height)) {
+                    return Err(anyhow!("annotation extends outside observed image"));
+                }
+            }
+            for item in &mut parsed { transform_annotation(item, tr); }
+        }
+        let guard = if screen_scope {
+            observed.map(|t| (i64::from(t.orig_left),i64::from(t.orig_top),i64::from(t.orig_left)+i64::from(t.orig_width),i64::from(t.orig_top)+i64::from(t.orig_height),0))
+        } else if !uia {
+            last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty())
+                .map(|r| (i64::from(r.left),i64::from(r.top),i64::from(r.right),i64::from(r.bottom),140))
+        } else { None };
+        if let Some((left,top,right,bottom,margin)) = guard {
+            for item in &parsed {
+                if annotation_anchors(item).iter().any(|(x,y)| *x < left-margin || *x > right+margin || *y < top-margin || *y > bottom+margin
+                    || (right < 0 && *x > 0) || (bottom < 0 && *y > 0)) {
+                    return Err(anyhow!("annotation extends outside {} bounds; use observed image coordinates or a UIA target", if screen_scope { "observed screen" } else { "active window" }));
+                }
+            }
+        }
+        out.extend(parsed);
+    }
+    if buadive_cursor::annotate::compute_bounds(&out).is_none() {
+        return Err(anyhow!("annotation geometry exceeds the overlay memory budget or has invalid dimensions"));
     }
     Ok(out)
 }
@@ -5788,6 +5857,42 @@ fn annotate_screen_parses_rect_arrays_inherits_top_color_and_blocks_wrong_monito
     assert!(parse_annotation_args(&oob, Some(&upper_win), Some(tr)).is_err());
 }
 
+#[test]
+fn object_annotations_preserve_requested_shape() {
+    let mut snap = UiSnapshot::default();
+    snap.nodes.push(buadive_uia::UiNode {
+        id: "e1".into(), name: "Lưu tệp".into(),
+        rect: buadive_uia::Rect { left: 300, top: 240, right: 400, bottom: 280 },
+        ..Default::default()
+    });
+    for (kind, expected) in [("arrow", "arrow"), ("ellipse", "circle"), ("label", "label")] {
+        let items = parse_annotation_args(&serde_json::json!({"id":"e1", "type":kind}), Some(&snap), None).unwrap();
+        assert_eq!(serde_json::to_value(&items[0]).unwrap()["type"], expected);
+    }
+}
+
+#[test]
+fn screenshot_annotations_support_all_shapes_across_the_observed_display() {
+    let mut snap = UiSnapshot::default();
+    snap.window.rect = buadive_uia::Rect { left: 300, top: 200, right: 600, bottom: 500 };
+    let tr = ShotTransform { orig_left: -1600, orig_top: -900, orig_width: 1600,
+        orig_height: 900, img_width: 800, img_height: 450 };
+    let args = serde_json::json!({"scope":"screen", "coordinate_space":"image", "items":[
+        {"type":"arrow","from_x":20,"from_y":30,"to_x":100,"to_y":120},
+        {"type":"circle","cx":100,"cy":120,"rx":30,"ry":20},
+        {"type":"label","x":40,"y":50,"text":"Cài đặt"},
+        {"type":"line","points":[[20,30],[40,50]]}
+    ]});
+    let items = parse_annotation_args(&args, Some(&snap), Some(tr)).unwrap();
+    assert!(matches!(&items[0], AnnotationItem::Arrow { from_x:-1560, from_y:-840, to_x:-1400, to_y:-660, .. }));
+    assert!(matches!(&items[1], AnnotationItem::Circle { cx:-1400, cy:-660, rx:60, ry:Some(40), .. }));
+    assert!(matches!(&items[2], AnnotationItem::Label { x:-1520, y:-800, .. }));
+    assert!(matches!(&items[3], AnnotationItem::Line { points, .. } if points == &[(-1560,-840),(-1520,-800)]));
+    assert!(parse_annotation_args(&args, Some(&snap), None).is_err(), "screen annotations need an observed capture");
+    let bad = serde_json::json!({"scope":"screen","items":[{"type":"arrow","from_x":-1500,"from_y":-700,"to_x":2000,"to_y":120}]});
+    assert!(parse_annotation_args(&bad, Some(&snap), Some(tr)).is_err());
+}
+
 /// Computes a clamped square native-pixel crop region (`crop_side x crop_side`) centered on
 /// `center` strictly inside `win_rect` (supports negative multi-monitor coordinates cleanly).
 fn compute_foveated_crop(
@@ -6088,4 +6193,42 @@ fn window_matches_truncated_ellipsis_nested_parens_and_snippet_crop_object() {
             height: 800
         })
     ));
+}
+
+#[test]
+fn visual_annotation_preserves_requested_shape() {
+    for (kind, expected) in [("arrow","arrow"),("ellipse","circle"),("label","label"),("box","box")] {
+        let args = visual_annotation_args(&serde_json::json!({"type":kind,"label":"Cài đặt"}), (400,300), "Cài đặt");
+        let items = parse_annotation_args(&args, None, None).unwrap();
+        let item = serde_json::to_value(&items[0]).unwrap();
+        assert_eq!(item["type"], expected);
+        assert!(item["text"] == "Cài đặt" || item["label"] == "Cài đặt");
+    }
+}
+
+#[test]
+fn annotation_batches_reject_invalid_items_and_outside_endpoints() {
+    let mut snap = UiSnapshot::default();
+    snap.window.rect = buadive_uia::Rect { left:0, top:0, right:800, bottom:600 };
+    for args in [
+        serde_json::json!({"items":[{"x":20,"y":30},{"type":"arrow","to_x":100}]}),
+        serde_json::json!({"id":"e1","items":[{"type":"arrow","from_x":9000,"from_y":50,"to_x":200,"to_y":200}]}),
+        serde_json::json!({"type":"line","points":[[20,30],[9000,60]]}),
+        serde_json::json!({"x":4294967316_i64,"y":30,"width":40,"height":20}),
+    ] { assert!(parse_annotation_args(&args, Some(&snap), None).is_err()); }
+}
+
+#[test]
+fn legacy_image_annotations_reject_pixels_outside_capture_before_transforming() {
+    let tr = ShotTransform { orig_left: 1_000_000, orig_top: 0, orig_width: 1_000_000,
+        orig_height: 100, img_width: 1, img_height: 100 };
+    let args = serde_json::json!({"img_rect":[0,0,1_000_000,40]});
+    assert!(parse_annotation_args(&args, None, Some(tr)).is_err());
+    let ordinary = ShotTransform { orig_left:0, orig_top:0,orig_width:1600,
+        orig_height:900,img_width:800,img_height:450 };
+    for args in [
+        serde_json::json!({"ix":801,"iy":50}),
+        serde_json::json!({"img_rect":[-20,10,50,60]}),
+        serde_json::json!({"ix":700,"iy":50,"iw":200,"ih":20}),
+    ] { assert!(parse_annotation_args(&args,None,Some(ordinary)).is_err()); }
 }

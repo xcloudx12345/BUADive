@@ -2808,6 +2808,7 @@ impl AgentHarness {
             // turns in 0 ms and deterministically verifies every returned action is grounded in
             // both user speech AND live interactive UIA controls; ANY ungrounded output escalates
             // cleanly to the configured Cloud LLM without touching the screen!
+            let reflex_speech = crate::reflex_guard::reflex_speech(&input.text);
             let cur_reflex_rev = (input.utterance, input.revision);
             if cfg.local_reflex_enabled && !agenda::hold_enter(&input.text)
                 && pending_images.is_empty()
@@ -2821,7 +2822,7 @@ impl AgentHarness {
                 if let Some(ref snap) = last_snap {
                     self.observer.record(snap.clone());
                     match crate::reflex_guard::should_attempt_local_reflex(
-                        &input.text,
+                        &reflex_speech,
                         input.is_final,
                         snap,
                         task_actions_taken,
@@ -2863,7 +2864,7 @@ impl AgentHarness {
                                     tokio::time::timeout(
                                         Duration::from_millis(2200),
                                         buadive_providers::shared_onejev().infer_vision_ril(
-                                            &input.text,
+                                            &reflex_speech,
                                             input.is_final,
                                             &shot.base64_data,
                                             rect,
@@ -2874,12 +2875,12 @@ impl AgentHarness {
                                     Ok(Err(anyhow::anyhow!("window screenshot unavailable")))
                                 }
                             } else {
-                                let dom_compact = crate::reflex_guard::build_reflex_dom(snap, &input.text, 16);
+                                let dom_compact = crate::reflex_guard::build_reflex_dom(snap, &reflex_speech, 16);
                                 // Pass empty history on fresh first-step reflex so prior unrelated tasks
                                 // (e.g. an earlier Google search) can never poison the 0.8B reflex!
                                 let mut first = tokio::time::timeout(
                                     Duration::from_millis(1200),
-                                    self.local_reflex.infer(&input.text, input.is_final, &[], &dom_compact),
+                                    self.local_reflex.infer(&reflex_speech, input.is_final, &[], &dom_compact),
                                 )
                                 .await;
                                 // If Mode A DOM Reflex asks for visual grounding (`find!"..."`) and unified
@@ -2903,7 +2904,7 @@ impl AgentHarness {
                                                 first = tokio::time::timeout(
                                                     Duration::from_millis(2200),
                                                     buadive_providers::shared_onejev().infer_vision_ril(
-                                                        &input.text,
+                                                        &reflex_speech,
                                                         input.is_final,
                                                         &shot.base64_data,
                                                         rect,
@@ -7727,7 +7728,7 @@ fn build_turn_system_prompt(cfg: &AppConfig, model: &str, effort: buadive_core::
 }
 
 fn with_answer_prompt(mut base: String, cfg: &AppConfig) -> String {
-    if cfg.shows_answers_on_screen() {
+    if cfg.shows_answers_on_screen() || cfg.reply_bubbles {
         #[cfg(windows)]
         base.push_str(crate::prompt::WINDOWS_REPLY_POSITION);
         base.push_str(crate::prompt::ON_SCREEN_ANSWERS);

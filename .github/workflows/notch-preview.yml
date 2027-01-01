@@ -31,6 +31,8 @@ jobs:
         run: |
           cargo run --locked -p buadive-app --bin buadive -- snap --tab notch --out notch.png
           cargo run --locked -p buadive-app --bin buadive -- snap --tab models --out models.png
+          cargo run --locked -p buadive-app --bin buadive -- snap --tab captions --out captions.png
+          cargo run --locked -p buadive-app --bin buadive -- snap --tab annotations --out annotations.png
       - uses: actions/upload-artifact@v4
         with:
           name: UI-previews
@@ -38,6 +40,8 @@ jobs:
           path: |
             notch.png
             models.png
+            captions.png
+            annotations.png
       - name: Build Windows installer
         shell: pwsh
         run: ./scripts/package.ps1
