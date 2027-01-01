@@ -769,7 +769,7 @@ fn has_typing_verb(low: &str) -> bool {
 
 fn content_tokens(s: &str) -> HashSet<String> {
     let stops: HashSet<&str> = STOPWORDS.iter().copied().collect();
-    s.to_ascii_lowercase()
+    s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|tok| tok.len() >= 2 && !stops.contains(*tok))
         .map(str::to_string)
@@ -780,7 +780,7 @@ fn lexical_overlap_score(query_tokens: &HashSet<String>, label: &str) -> usize {
     if query_tokens.is_empty() {
         return 0;
     }
-    let low_label = label.to_ascii_lowercase();
+    let low_label = label.to_lowercase();
     let label_tokens: HashSet<String> = low_label
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2)
@@ -1009,4 +1009,13 @@ fn vietnamese_simple_commands_use_local_reflex_without_admitting_negations() {
         assert!(should_attempt_local_reflex(&reflex_speech(raw), true, &snap, 0).is_err(), "{raw}");
     }
     assert!(should_attempt_local_reflex(&reflex_speech("Bấm Lưu"), true, &snap, 0).is_ok());
+}
+
+#[test]
+fn vietnamese_targets_match_uppercase_accented_control_names() {
+    let query = content_tokens("click lưu tệp");
+    assert!(lexical_overlap_score(&query, "LƯU TỆP") >= 4);
+    assert_eq!(lexical_overlap_score(&query, "ĐÓNG"), 0);
+    let query = content_tokens("highlight cài đặt");
+    assert!(lexical_overlap_score(&query, "CÀI ĐẶT") >= 4);
 }
