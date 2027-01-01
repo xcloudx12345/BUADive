@@ -118,12 +118,12 @@ pub fn show_with_pointer(
     if items.is_empty() {
         return Err(anyhow!("annotate_screen requires at least one annotation item"));
     }
-    if compute_bounds(&items).is_none() {
-        return Err(anyhow!("annotation geometry exceeds the overlay memory budget or has invalid coordinates"));
-    }
+    let (_, _, w, h) = compute_bounds(&items)
+        .ok_or_else(|| anyhow!("annotation geometry exceeds the overlay memory budget or has invalid coordinates"))?;
     let count = items.len();
     let tx = overlay_tx()?;
     let ink = cursor.map_or_else(Vec::new, |c| {
+        if w * h > MAX_ANIMATED_PIXELS as i32 { c.hide(); return Vec::new(); }
         let strokes = Ink::sequence(&items, Instant::now(), glide_ms);
         if strokes.is_empty() { c.hide(); } else { c.trace(strokes.clone()); }
         strokes
@@ -165,16 +165,32 @@ pub fn annotation_frame(
     render_annotations(items, inter(true))
 }
 
+const MAX_ANIMATED_PIXELS: usize = 1_200_000;
+
+fn annotation_opacity(remaining: Duration, pixels: usize) -> f32 {
+    if remaining.is_zero() { 0. }
+    else if pixels > MAX_ANIMATED_PIXELS { 1. }
+    else { (remaining.as_secs_f32()/0.16).min(1.) }
+}
+
+#[test]
+fn large_annotation_surfaces_expire_without_repeated_fade_uploads() {
+    assert_eq!(annotation_opacity(Duration::from_millis(80), 12_000_000), 1.);
+    assert!((annotation_opacity(Duration::from_millis(80), 100_000) - 0.5).abs() < 0.01);
+    assert_eq!(annotation_opacity(Duration::ZERO, 12_000_000), 0.);
+}
+
 fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
     let panel = Panel::new("BUADiveScreenAnnotateClass", "BUADive Screen Annotations")?;
     let mut items = Vec::new();
     let mut expires: Option<Instant> = None;
     let mut ink = Vec::new();
     let mut visible = false;
-    let mut cached = None;
+    let mut cached: Option<(i32, i32, Pixmap)> = None;
     loop {
         pump_messages();
-        let fading = expires.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= Duration::from_millis(175));
+        let pixels = cached.as_ref().map_or(0, |(_,_,frame)| frame.width() as usize * frame.height() as usize);
+        let fading = pixels <= MAX_ANIMATED_PIXELS && expires.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= Duration::from_millis(175));
         let wait = if !ink.is_empty() || fading { 14 } else { 100 };
         let mut dirty = !ink.is_empty();
         match rx.recv_timeout(Duration::from_millis(wait)) {
@@ -188,7 +204,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                 items = next;
                 // Avoid repeatedly uploading a full virtual desktop to a layered window.
                 ink = trace;
-                if !ink.is_empty() && compute_bounds(&items).is_some_and(|(_,_,w,h)| w*h > 1_200_000) {
+                if !ink.is_empty() && compute_bounds(&items).is_some_and(|(_,_,w,h)| w*h > MAX_ANIMATED_PIXELS as i32) {
                     ink.clear();
                 }
                 let end = ink.last().map_or_else(Instant::now, Ink::end);
@@ -200,7 +216,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         let now = Instant::now();
-        let alpha = expires.map_or(1., |end| (end.saturating_duration_since(now).as_secs_f32()/0.16).min(1.));
+        let alpha = expires.map_or(1., |end| annotation_opacity(end.saturating_duration_since(now), pixels));
         if alpha <= 0. {
             items.clear();
             expires = None;

@@ -35,7 +35,7 @@ Supported item examples follow.
 
 Reply positioning adds no model request. Pinned cards require no background capture. Automatic placement checks the background at most once per second after word reveal and ignores synthetic pointer activity. Fonts and rendered surfaces are cached. New text draws only newly revealed words, with a repaint when wrapping or bounds change.
 
-Annotation surfaces have a 16,777,216-pixel budget, approximately 64 MiB per RGBA surface. Requests exceeding it return an error instead of cropping the marks. At most 256 items and 4,096 points per line are accepted. Large annotation surfaces skip stroke animation. Native window upload buffers can add memory beyond the raster surface.
+Annotation surfaces have a 16,777,216-pixel budget, approximately 64 MiB per RGBA surface. Requests exceeding it return an error instead of cropping the marks. At most 256 items and 4,096 points per line are accepted. Large annotation surfaces skip stroke and fade animation to avoid repeated full-desktop uploads. Native window upload buffers can add memory beyond the raster surface.
 
 Short Vietnamese click and highlight commands are canonicalized only for local inference. Original user text remains in turn history and is sent unchanged to the main planner. Negations and compound goals bypass local reflex. Installed Dive Vision can handle local DOM inference and simple visual annotations. Blind visual clicks continue through the main planner's existing accuracy checks.
 
