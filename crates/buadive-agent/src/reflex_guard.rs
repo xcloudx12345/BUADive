@@ -30,6 +30,35 @@ const STOPWORDS: &[&str] = &[
     "and", "or", "then", "no", "not", "said", "meant",
 ];
 
+/// Canonical command for local inference. User text remains unchanged in turn history.
+pub fn reflex_speech(speech: &str) -> String {
+    let low = speech.trim().trim_end_matches(['.', '!', '?', ',']).to_lowercase();
+    let words = low.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = words.strip_prefix("hãy ").unwrap_or(&words);
+    let text = text.strip_suffix(" nhé").unwrap_or(text);
+    // Compound goals and negative instructions stay with the main planner.
+    let padded = format!(" {text} ");
+    if [" đừng ", " không ", " chớ ", " rồi ", " sau đó ", " và ", " nhưng ", " tại sao ", " vì sao ", " làm sao "]
+        .iter().any(|part| padded.contains(part)) {
+        return format!("explain {speech}");
+    }
+    if let Some(command) = match text {
+        "cuộn lên" | "cuon len" => Some("scroll up"),
+        "cuộn xuống" | "cuon xuong" => Some("scroll down"),
+        _ => None,
+    } { return command.to_owned(); }
+    for (prefix, verb) in [
+        ("nhấp vào ", "click"), ("nhấn vào ", "click"), ("bấm vào ", "click"),
+        ("nhấp ", "click"), ("nhấn ", "click"), ("bấm ", "click"),
+        ("đánh dấu ", "highlight"), ("tô sáng ", "highlight"), ("chỉ vào ", "highlight"),
+    ] {
+        if let Some(target) = text.strip_prefix(prefix).filter(|t| !t.is_empty()) {
+            return format!("{verb} {target}");
+        }
+    }
+    speech.to_owned()
+}
+
 /// Fast pre-filter (`< 0.01 ms`) deciding whether a turn is a clean, simple reflex candidate
 /// or should bypass Tier 0.5 immediately and go straight to the Cloud LLM (`Codex`/`Claude`/etc.).
 pub fn should_attempt_local_reflex(
@@ -50,7 +79,7 @@ pub fn should_attempt_local_reflex(
     if trimmed.is_empty() {
         return Err("empty speech");
     }
-    let low = trimmed.to_ascii_lowercase();
+    let low = reflex_speech(trimmed).to_lowercase();
     let words: Vec<&str> = low.split_whitespace().collect();
 
     // Long utterances (> 9 words) are multi-step or conversational -> Cloud LLM.
@@ -260,7 +289,7 @@ pub fn validate_reflex_decision(
     is_final: bool,
     snap: &UiSnapshot,
 ) -> Result<(), String> {
-    let low = speech.trim().to_ascii_lowercase();
+    let low = reflex_speech(speech).trim().to_lowercase();
     match decision {
         ReflexDecision::Escalate { .. } | ReflexDecision::FindVisual(_) => Ok(()),
         ReflexDecision::WaitSpeech => {
@@ -617,7 +646,7 @@ pub fn validate_vision_reflex_decision(
     is_final: bool,
     target_rect: (i32, i32, i32, i32),
 ) -> Result<(), String> {
-    let low = speech.trim().to_ascii_lowercase();
+    let low = reflex_speech(speech).trim().to_lowercase();
     match decision {
         ReflexDecision::Escalate { .. } | ReflexDecision::FindVisual(_) => Ok(()),
         ReflexDecision::WaitSpeech => {
@@ -964,4 +993,20 @@ mod tests {
         let tab_open = parse_reflex_ril("«open!\"https://huggingface.co\"»").unwrap();
         assert!(validate_reflex_decision(&tab_open, "open the hugging face tab", true, &yt).is_err());
     }
+}
+
+#[test]
+fn vietnamese_simple_commands_use_local_reflex_without_admitting_negations() {
+    for (raw, want) in [
+        ("Hãy bấm Lưu nhé", "click lưu"),
+        ("Nhấp vào Cài đặt", "click cài đặt"),
+        ("Đánh dấu nút Lưu", "highlight nút lưu"),
+        ("Chỉ vào nút Settings", "highlight nút settings"),
+        ("Cuộn xuống", "scroll down"),
+    ] { assert_eq!(reflex_speech(raw), want); }
+    let snap = UiSnapshot::default();
+    for raw in ["Đừng bấm Lưu", "Không click Save", "bấm Lưu rồi mở Settings", "hãy bấm Save và đóng cửa sổ", "bấm nút nhưng không gửi", "Tại sao click Save", "vẽ mũi tên vào Lưu"] {
+        assert!(should_attempt_local_reflex(&reflex_speech(raw), true, &snap, 0).is_err(), "{raw}");
+    }
+    assert!(should_attempt_local_reflex(&reflex_speech("Bấm Lưu"), true, &snap, 0).is_ok());
 }

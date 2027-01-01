@@ -118,6 +118,9 @@ pub fn show_with_pointer(
     if items.is_empty() {
         return Err(anyhow!("annotate_screen requires at least one annotation item"));
     }
+    if compute_bounds(&items).is_none() {
+        return Err(anyhow!("annotation geometry exceeds the overlay memory budget or has invalid coordinates"));
+    }
     let count = items.len();
     let tx = overlay_tx()?;
     let ink = cursor.map_or_else(Vec::new, |c| {
@@ -176,8 +179,13 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         let mut dirty = !ink.is_empty();
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(AnnotateCmd::Show { items: added, duration_ms, append, ink: trace }) => {
-                if !append { items.clear(); }
-                items.extend(added);
+                let mut next = if append { items.clone() } else { Vec::new() };
+                next.extend(added);
+                if compute_bounds(&next).is_none() {
+                    tracing::warn!("Annotation batch exceeds overlay bounds, retaining previous marks");
+                    continue;
+                }
+                items = next;
                 // Avoid repeatedly uploading a full virtual desktop to a layered window.
                 ink = trace;
                 if !ink.is_empty() && compute_bounds(&items).is_some_and(|(_,_,w,h)| w*h > 1_200_000) {
@@ -296,7 +304,28 @@ fn layout_labels(items: &[AnnotationItem], font: Option<&Font>) -> Vec<Callout> 
     placed
 }
 
+// A bounded surface permits ultrawide and negative-origin desktops without cropping.
+// Reject pathological inputs before callout, stroke or raster arithmetic.
+const MAX_OVERLAY_PIXELS: i64 = 16 * 1024 * 1024;
+fn valid_items(items: &[AnnotationItem]) -> bool {
+    let coordinate = |v: i32| (-1_000_000..=1_000_000).contains(&v);
+    !items.is_empty() && items.len() <= 256 && items.iter().all(|item| match item {
+        AnnotationItem::Box { x, y, width, height, .. } =>
+            coordinate(*x) && coordinate(*y) && (1..=1_000_000).contains(width) && (1..=1_000_000).contains(height),
+        AnnotationItem::Circle { cx, cy, rx, ry, .. } =>
+            coordinate(*cx) && coordinate(*cy) && (1..=1_000_000).contains(rx)
+                && ry.is_none_or(|r| (1..=1_000_000).contains(&r)),
+        AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. } =>
+            [*from_x, *from_y, *to_x, *to_y].into_iter().all(coordinate),
+        AnnotationItem::Line { points, width, .. } =>
+            (2..=4096).contains(&points.len()) && points.iter().all(|(x,y)| coordinate(*x) && coordinate(*y))
+                && width.is_none_or(|w| w.is_finite() && w > 0. && w <= 32.),
+        AnnotationItem::Label { x, y, .. } => coordinate(*x) && coordinate(*y),
+    })
+}
+
 pub fn compute_bounds(items: &[AnnotationItem]) -> Option<(i32, i32, i32, i32)> {
+    if !valid_items(items) { return None; }
     let labels = layout_labels(items, inter(true));
     bounds(items, &labels)
 }
@@ -335,10 +364,14 @@ fn bounds(items: &[AnnotationItem], labels: &[Callout]) -> Option<(i32, i32, i32
         include(label.x + label.width, label.y + 30);
     }
     if l == i32::MAX { return None; }
-    Some((l - 20, t - 20, (r - l + 40).clamp(16, 3840), (b - t + 40).clamp(16, 2160)))
+    let w = i64::from(r) - i64::from(l) + 40;
+    let h = i64::from(b) - i64::from(t) + 40;
+    if w <= 0 || h <= 0 || w.checked_mul(h)? > MAX_OVERLAY_PIXELS { return None; }
+    Some((l.checked_sub(20)?, t.checked_sub(20)?, i32::try_from(w).ok()?, i32::try_from(h).ok()?))
 }
 
 fn render_annotations(items: &[AnnotationItem], font: Option<&Font>) -> Option<(i32, i32, Pixmap)> {
+    if !valid_items(items) { return None; }
     let labels = layout_labels(items, font);
     let (ox, oy, w, h) = bounds(items, &labels)?;
     let mut pixmap = Pixmap::new(w as u32, h as u32)?;
@@ -542,11 +575,14 @@ fn render_annotations(items: &[AnnotationItem], font: Option<&Font>) -> Option<(
 }
 
 pub fn preview(path: &str) -> Result<()> {
-    let item = AnnotationItem::Box {
-        x: 150, y: 180, width: 268, height: 36, label: Some("Quarterly report.pdf".into()),
-        color: None, fill_alpha: None,
-    };
-    let (_, _, pm) = render_annotations(&[item], inter(true)).ok_or_else(|| anyhow!("No annotation"))?;
+    let items = vec![
+        AnnotationItem::Box { x:180,y:120,width:260,height:52,label:Some("Tệp báo cáo.pdf".into()),color:Some("cyan".into()),fill_alpha:None },
+        AnnotationItem::Arrow { from_x:120,from_y:230,to_x:310,to_y:150,label:Some("Mở tệp ở đây".into()),color:Some("yellow".into()) },
+        AnnotationItem::Circle { cx:600,cy:150,rx:72,ry:Some(38),label:Some("Cài đặt".into()),color:Some("green".into()) },
+        AnnotationItem::Line { points:vec![(200,330),(280,310),(360,340),(440,315)],color:Some("pink".into()),width:Some(3.) },
+        AnnotationItem::Label { x:510,y:290,text:"Chú thích trên màn hình".into(),color:None },
+    ];
+    let (_, _, pm) = render_annotations(&items, inter(true)).ok_or_else(|| anyhow!("No annotation"))?;
     pm.save_png(path)?;
     Ok(())
 }
@@ -615,6 +651,22 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotations_span_wide_desktops_without_cropping() {
+        let items = [AnnotationItem::Arrow { from_x: -1800, from_y: -700,
+            to_x: 3700, to_y: 1400, label: None, color: None }];
+        let (x, y, w, h) = compute_bounds(&items).unwrap();
+        assert!(x <= -1800 && y <= -700);
+        assert!(x + w > 3700 && y + h > 1400);
+    }
+
+    #[test]
+    fn unreasonable_annotation_coordinates_are_rejected_without_overflow() {
+        let items = [AnnotationItem::Box { x: i32::MAX, y: i32::MIN,
+            width: 200, height: 80, label: None, color: None, fill_alpha: None }];
+        assert!(compute_bounds(&items).is_none());
+    }
 
     #[test]
     fn callout_text_has_even_padding_and_no_color_marker() {

@@ -1,8 +1,8 @@
-//! Answers written straight onto the screen, without a panel behind them.
+//! Readable click-through answers, constrained to the current display work area.
 use crate::placement::{CELL, NOTCH, ScreenMap};
 use crate::panel::{caption_screen_at, escape_down, Panel};
 use crate::screenshot::capture_without;
-use crate::typography::{draw_outlined, inter, measure_text};
+use crate::typography::{draw_text, inter, measure_text};
 use fontdue::Font;
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -10,13 +10,13 @@ use tiny_skia::Pixmap;
 
 const TITLE: &str = "BUA Dive Answer";
 const SIZE: f32 = 18.;
-const LINE: f32 = 25.;
+const LINE: f32 = 27.;
 /// Column widths to try. Narrow ones fit beside a page.
 const WIDTHS: [f32; 3] = [400., 320., 250.];
 const MAX_LINES: usize = 20;
 /// Lines set aside while the length of an answer is still unknown, if there is space for them.
-const ROOMS: [usize; 2] = [9, 4];
-const EDGE: f32 = 6.;
+const ROOMS: [usize; 2] = [4, 2];
+const EDGE: f32 = 14.;
 const FADE: f32 = 0.25;
 /// Pause between words.
 const PACE: Duration = Duration::from_millis(40);
@@ -71,7 +71,7 @@ fn send(message: Message) {
 }
 
 /// How often the place is checked while text is showing.
-const RECHECK: Duration = Duration::from_millis(500);
+const RECHECK: Duration = Duration::from_millis(1000);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Spot {
@@ -119,10 +119,10 @@ fn pinned(screen: Screen, text: &str, [px, py]: [u8; 2]) -> Option<(Spot, usize)
     let margin = 16.min(w.min(h) / 12).max(0);
     let limit = WIDTHS[0].min((w - margin * 2) as f32 - 2. * EDGE);
     if limit <= 0. { return None; }
-    let font = inter(true);
+    let font = inter(false);
     let lines = wrap(text, font, limit);
     let capacity = (((h - margin * 2) as f32 - EDGE * 2.) / LINE).floor() as usize;
-    let room = lines.len().min(capacity);
+    let room = lines.len().min(capacity).min(MAX_LINES);
     if room == 0 { return None; }
     let width = lines.iter().map(|l| measure_text(l, SIZE, font)).fold(1.0_f32, f32::max).ceil().min(limit);
     let (pw, ph) = size(width, room);
@@ -133,21 +133,37 @@ fn pinned(screen: Screen, text: &str, [px, py]: [u8; 2]) -> Option<(Spot, usize)
 }
 
 fn displayed_lines(text: &str, spot: Spot, room: usize) -> Vec<String> {
-    let mut lines = wrap(text, inter(true), spot.width);
-    if cfg!(windows) && lines.len() > room {
+    let mut lines = wrap(text, inter(false), spot.width);
+    if lines.len() > room {
         lines.truncate(room);
         if let Some(last) = lines.last_mut() {
-            *last = format!("{}…", crate::typography::fit(last, SIZE, inter(true), spot.width - SIZE).trim_end_matches('…'));
+            *last = format!("{}…", crate::typography::fit(last, SIZE, inter(false), spot.width - SIZE).trim_end_matches('…'));
         }
     }
     lines
 }
 
+/// Keep the entire card inside the visible work area, including during stream growth.
+fn constrain(screen: Screen, mut spot: Spot, room: usize) -> Option<(Spot, usize)> {
+    let (left, top, right, bottom) = screen.bounds;
+    let margin = 16.min((right - left).min(bottom - top) / 12).max(0);
+    let available = (right - left - 2 * margin) as f32 - 2. * EDGE;
+    let capacity = (((bottom - top - 2 * margin) as f32 - 2. * EDGE) / LINE).floor().max(0.) as usize;
+    if available <= 0. || capacity == 0 || room == 0 { return None; }
+    spot.width = spot.width.min(available);
+    let room = room.min(capacity).min(MAX_LINES);
+    let (w, h) = size(spot.width, room);
+    spot.x = spot.x.clamp(left + margin, (right - margin - w.ceil() as i32).max(left + margin));
+    spot.y = spot.y.clamp(top + margin, (bottom - margin - h.ceil() as i32).max(top + margin));
+    Some((spot, room))
+}
+
 fn locate_reply(screen: Screen, text: &str, arriving: bool, at: Position, locate: Locator) -> Option<(Spot, usize)> {
-    match at {
+    let (spot, room) = match at {
         Some(pos) => pinned(screen, text, pos),
         None => locate(screen, text, arriving, None),
-    }
+    }?;
+    constrain(screen.layout(), spot, room)
 }
 
 #[cfg(windows)]
@@ -255,17 +271,14 @@ impl Shown {
             if repaint { self.redraw(); }
             return;
         }
-        let lines = wrap(&text, inter(true), self.spot.width);
-        let changed = !continues(&self.lines, &lines);
+        let wanted = wrap(&text, inter(false), self.spot.width).len() + usize::from(stay.is_none()) * 2;
+        let Some((spot, room)) = constrain(self.screen.layout(), self.spot, wanted) else { return };
+        let lines = displayed_lines(&text, spot, room);
+        let changed = !continues(&self.lines, &lines) || spot != self.spot || room != self.room;
         (self.text, self.lines, self.stay, self.end) = (text, lines, stay, None);
-        if self.lines.len() > self.room {
-            self.room = (self.lines.len() + 2).min(MAX_LINES);
-            // It may now reach content below, so look for a better place right away.
-            (self.checked, self.unsettled) = (Instant::now() - RECHECK, true);
-            self.redraw();
-        } else if changed {
-            self.redraw();
-        }
+        (self.spot, self.room) = (spot, room);
+        self.words = self.words.min(self.total());
+        if changed { self.redraw(); }
     }
 
     /// Looks for a better place. Returns true if the text moved.
@@ -273,12 +286,13 @@ impl Shown {
         self.checked = Instant::now();
         // Once the answer is complete, only the lines it uses matter.
         let room = if self.stay.is_some() { self.lines.len() } else { self.room };
-        let Some((spot, room)) = place(self.screen, &self.text, self.stay.is_none(), Some((self.spot, room))) else { return false };
+        let Some((spot, room)) = place(self.screen, &self.text, self.stay.is_none(), Some((self.spot, room)))
+            .and_then(|(s, r)| constrain(self.screen.layout(), s, r)) else { return false };
         let better = spot != self.spot;
         let moves = better && self.unsettled;
         if moves {
             (self.spot, self.room, self.since) = (spot, room, Instant::now());
-            self.lines = wrap(&self.text, inter(true), spot.width);
+            self.lines = displayed_lines(&self.text, spot, room);
             self.redraw();
         }
         self.unsettled = better && !moves;
@@ -388,8 +402,8 @@ fn run(rx: mpsc::Receiver<Message>) {
             false
         };
         // The user may switch windows or scroll while reading.
-        if s.at.is_none() && !cfg!(target_os = "linux")
-            && (opacity == 1. || s.unsettled)
+        if s.at.is_none() && !crate::input::is_synthetic_pointer_active()
+            && s.words >= s.total() && (opacity == 1. || s.unsettled)
             && s.checked.elapsed() >= RECHECK
         {
             if s.check() {
@@ -433,15 +447,15 @@ fn place_on(
         return Some((Spot { x: s.x + left, y: s.y + top, ..s }, room));
     }
     // A display outside a screen-sharing grant can still show shaded text.
-    current.or_else(|| {
-        let width = WIDTHS[0].min((right - left) as f32 - 2. * EDGE);
+    current.and_then(|(s, r)| constrain(screen, s, r)).or_else(|| {
+        let width = WIDTHS[0].min((right - left) as f32 - 2. * EDGE - 32.);
         if width <= 0. { return None; }
-        let room = wrap(text, inter(true), width).len();
+        let room = wrap(text, inter(false), width).len();
         let (w, h) = size(width, room);
         let spare = (bottom - top - h as i32).max(0);
         let x = left + (right - left - w as i32) / 2;
         let y = top + (spare / 3).max(NOTCH).min(spare);
-        (room > 0).then_some((Spot { x, y, width, light: false, busy: true }, room))
+        constrain(screen, Spot { x, y, width, light: false, busy: true }, room)
     })
 }
 
@@ -466,7 +480,7 @@ fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usiz
     let mut best: Option<(f32, usize, crate::placement::Area)> = None;
     for spare in if arriving { &ROOMS[..] } else { &[0][..] } {
         for width in WIDTHS {
-            let lines = wrap(text, inter(true), width).len();
+            let lines = wrap(text, inter(false), width).len();
             if lines == 0 { return None; }
             // An answer still arriving keeps some space for its next lines.
             let room = if lines > *spare { lines + if arriving { 2 } else { 0 } } else { *spare };
@@ -545,7 +559,7 @@ fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
     for arriving in [false, true] {
         let (spot, room) = pick(&map, text, arriving, None).unwrap();
         assert!(!spot.busy && spot.light && spot.width == 250. && spot.x >= 1180, "{spot:?}");
-        assert!(room >= wrap(text, inter(true), spot.width).len());
+        assert!(room >= wrap(text, inter(false), spot.width).len());
         assert_eq!(pick(&map, text, arriving, Some((spot, room))), Some((spot, room)), "it stays there");
         // From on top of the page it moves into the margin.
         let over = Spot { x: 300, y: 300, width: 400., light: true, busy: true };
@@ -555,15 +569,11 @@ fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
 }
 
 #[test]
-fn only_words_over_other_content_are_shaded() {
-    let lines = ["One two".to_string()];
-    let clear = |busy| {
-        let mut pixmap = blank(400., 1, 1.).unwrap();
-        draw(&mut pixmap, &lines, 0..2, Spot { x: 0, y: 0, width: 400., light: false, busy });
-        pixmap.pixels().iter().filter(|p| p.alpha() == 0).count() as f32 / pixmap.pixels().len() as f32
-    };
-    let (plain, shaded) = (clear(false), clear(true));
-    assert!(plain > shaded + 0.05 && shaded > 0.5, "{plain} {shaded}");
+fn reply_cards_keep_rounded_transparent_corners() {
+    let mut image = blank(250., 1, 1.).unwrap();
+    draw(&mut image, &["Xin chào".into()], 0..2, Spot { x: 0, y: 0, width: 250., light: false, busy: true });
+    assert_eq!(image.pixel(0, 0).unwrap().alpha(), 0);
+    assert!(image.pixel(140, 10).unwrap().alpha() >= 240);
 }
 
 fn size(width: f32, lines: usize) -> (f32, f32) {
@@ -575,34 +585,35 @@ fn blank(width: f32, lines: usize, scale: f32) -> Option<Pixmap> {
     Pixmap::new((w * scale).ceil() as u32, (h * scale).ceil() as u32)
 }
 
-/// Fills left, top, right and height with a mostly opaque colour.
-fn shade(pixmap: &mut Pixmap, (r, g, b): (u8, u8, u8), [left, top, right, height]: [f32; 4]) {
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(r, g, b, 218);
-    paint.blend_mode = tiny_skia::BlendMode::Source;
-    if let Some(rect) = tiny_skia::Rect::from_ltrb(left.round(), top.round(), right.round(), (top + height).round()) {
-        pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
-    }
+/// The backing is almost opaque so contrast does not depend on the desktop beneath it.
+fn palette(light: bool) -> ((u8, u8, u8), (u8, u8, u8)) {
+    if light { ((248, 250, 252), (23, 32, 48)) } else { ((20, 27, 40), (243, 246, 252)) }
 }
 
-/// Draws the words in `range`, counted over all lines. Lines start at the left so that written words stay put.
+/// Paint the backing once, then rasterize only newly revealed words.
 fn draw(pixmap: &mut Pixmap, lines: &[String], range: std::ops::Range<usize>, spot: Spot) {
-    let Some(font) = inter(true) else { return };
+    let Some(font) = inter(false) else { return };
     let scale = pixmap.width() as f32 / size(spot.width, 1).0;
-    let (white, black) = ((255, 255, 255), (14, 14, 16));
-    let (face, edge) = if spot.light { (black, white) } else { (white, black) };
+    let (back, face) = palette(spot.light);
+    if range.start == 0 {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(back.0, back.1, back.2, 250);
+        paint.anti_alias = true;
+        if let Some(path) = crate::annotate::rounded_rect(0.5, 0.5,
+            pixmap.width() as f32 - 1., pixmap.height() as f32 - 1., 10. * scale) {
+            pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        }
+    }
+    let space = measure_text(" ", SIZE, Some(font));
     let mut index = 0;
     for (i, line) in lines.iter().enumerate() {
         let mut x = EDGE;
         for word in line.split(' ') {
             if range.contains(&index) {
-                if spot.busy {
-                    let end = x + measure_text(word, SIZE, Some(font)) + EDGE;
-                    shade(pixmap, edge, [if x == EDGE { 0. } else { x }, EDGE + i as f32 * LINE, end, LINE].map(|v| v * scale));
-                }
-                draw_outlined(pixmap, font, word, SIZE, scale, x, EDGE + i as f32 * LINE + 18., face, edge);
+                draw_text(pixmap, font, word, SIZE * scale, (x * scale).round() as i32,
+                    ((EDGE + i as f32 * LINE + SIZE) * scale).round() as i32, face);
             }
-            x += measure_text(word, SIZE, Some(font)) + measure_text(" ", SIZE, Some(font));
+            x += measure_text(word, SIZE, Some(font)) + space;
             index += 1;
         }
     }
@@ -613,7 +624,7 @@ fn an_arriving_answer_adds_words_without_moving_written_ones() {
     let text = "Red, green and blue make white light, which is why screens use tiny dots of each.\nPrinters use cyan, magenta and yellow.";
     let ends: Vec<_> = text.char_indices().filter(|(_, c)| c.is_whitespace()).map(|(i, _)| i).collect();
     for pair in ends.windows(2) {
-        let [old, new] = [pair[0], pair[1]].map(|end| wrap(&text[..end], inter(true), WIDTHS[0]));
+        let [old, new] = [pair[0], pair[1]].map(|end| wrap(&text[..end], inter(false), WIDTHS[0]));
         assert!(continues(&old, &new), "{old:?} -> {new:?}");
     }
     let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -647,7 +658,7 @@ fn wrap(text: &str, font: Option<&Font>, width: f32) -> Vec<String> {
 
 #[test]
 fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
-    let font = inter(true);
+    let font = inter(false);
     let lines = wrap("The **total** is 42.\n\nIt adds `6` sevens.", font, 400.);
     assert_eq!(lines, ["The total is 42.", "It adds 6 sevens."]);
     let long = wrap(&"several words that need wrapping ".repeat(80), font, 400.);
@@ -656,4 +667,75 @@ fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
     assert!(long.iter().all(|l| measure_text(l, SIZE, font) <= 400.));
     assert!(wrap("  ", font, 400.).is_empty());
     assert!(reading_time("42") >= Duration::from_secs(8));
+}
+
+#[test]
+fn long_automatic_replies_and_stream_growth_stay_in_the_work_area() {
+    let screen = Screen { bounds: (-320, -180, 0, -20), scale: 1. };
+    let locate: Locator = |s, t, a, c| place_on(s, None, t, a, c);
+    let long = "Tiếng Việt dễ đọc, không che mất nội dung. ".repeat(80);
+    let mut reply = Shown::on_screen("Xin chào".into(), None, screen, None, locate).unwrap();
+    reply.update(long.clone(), Some(Duration::from_secs(8)));
+    let (x, y) = screen.origin(reply.spot);
+    assert!(x >= -320 && y >= -180);
+    assert!(x + reply.pixmap.width() as i32 <= 0);
+    assert!(y + reply.pixmap.height() as i32 <= -20);
+    assert!(reply.lines.last().unwrap().ends_with('…'));
+    assert_eq!(reply.text, long, "full text remains available to the answer state");
+}
+
+#[test]
+fn reply_text_has_a_continuous_readable_backing_on_any_background() {
+    for light in [false, true] {
+        let mut image = blank(250., 2, 1.).unwrap();
+        draw(&mut image, &["Xin chào".into(), "Đây là câu trả lời.".into()], 0..20,
+            Spot { x: 0, y: 0, width: 250., light, busy: false });
+        assert!(image.pixel(200, 10).unwrap().alpha() >= 240,
+            "contrast must hold even when the desktop changes behind the text");
+    }
+}
+
+#[test]
+fn pinned_stream_updates_keep_the_line_limit() {
+    let screen = Screen { bounds: (0, 0, 1600, 2000), scale: 1. };
+    let mut shown = Shown::on_screen("Xin chào".into(), None, screen, Some([100,100]), place).unwrap();
+    shown.update("Một câu trả lời dài\n".repeat(80), Some(Duration::from_secs(8)));
+    assert!(shown.lines.len() <= 20);
+    assert!(shown.lines.last().unwrap().ends_with('…'));
+    assert!(shown.spot.y + shown.pixmap.height() as i32 <= 2000);
+}
+
+/// Render the production text/card renderer for Windows CI visual inspection.
+pub fn preview(path: &str) -> anyhow::Result<()> {
+    let mut canvas = Pixmap::new(960, 380).ok_or_else(|| anyhow::anyhow!("caption preview allocation"))?;
+    canvas.fill(tiny_skia::Color::from_rgba8(96, 110, 128, 255));
+    let text = "Đã tìm thấy Cài đặt.\nBạn có thể thay đổi vị trí câu trả lời theo ý muốn. Tiếng Việt hiển thị đầy đủ dấu.";
+    for (x, light) in [(32, true), (504, false)] {
+        let spot = Spot { x:0, y:0, width: 396., light, busy:true };
+        let lines = displayed_lines(text, spot, 8);
+        let mut card = blank(spot.width, lines.len(), 1.).ok_or_else(|| anyhow::anyhow!("caption preview layout"))?;
+        draw(&mut card, &lines, 0..usize::MAX, spot);
+        canvas.draw_pixmap(x, 48, card.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    }
+    canvas.save_png(path)?;
+    Ok(())
+}
+
+#[test]
+fn vietnamese_reply_glyphs_and_contrast_are_readable() {
+    let font = inter(false).unwrap();
+    for ch in "ĐđĂăÂâÊêÔôƠơƯưẮằễỗựỵ".chars() { assert_ne!(font.lookup_glyph_index(ch), 0, "{ch}"); }
+    let luminance = |rgb: (u8,u8,u8)| {
+        let channel = |v: u8| { let c = f64::from(v)/255.; if c <= 0.04045 { c/12.92 } else { ((c+0.055)/1.055).powf(2.4) } };
+        0.2126*channel(rgb.0) + 0.7152*channel(rgb.1) + 0.0722*channel(rgb.2)
+    };
+    for light in [false,true] {
+        let (back,face) = palette(light);
+        for desktop in [0.,255.] {
+            let blend = |c: u8| ((f64::from(c)*250. + desktop*5.)/255.).round() as u8;
+            let a = luminance((blend(back.0),blend(back.1),blend(back.2)));
+            let b = luminance(face);
+            assert!((a.max(b)+0.05)/(a.min(b)+0.05) >= 7.);
+        }
+    }
 }
