@@ -216,6 +216,7 @@ impl LocalReflexClient {
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {}", exe.display()))?;
+        buadive_core::process::kill_with_this_process(&child);
         *guard = Some(RunningReflexServer {
             child,
             port,

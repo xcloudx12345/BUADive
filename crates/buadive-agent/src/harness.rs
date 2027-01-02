@@ -4087,7 +4087,9 @@ impl AgentHarness {
                     if parse_failures >= 2 {
                         final_summary = format!("{} returned two unreadable plans. Try again or switch models.", cfg.provider.display_name());
                         self.traces.push_event(&run_id, TraceEvent::new(
-                            step, TraceEventKind::Error, "Invalid model response", &final_summary,
+                            step, TraceEventKind::Error, "Invalid model response",
+                            format!("{final_summary}\nParser detail\n{e}\nRaw output\n{}",
+                                resp.raw_text.chars().take(4096).collect::<String>()),
                         ).with_duration(resp.elapsed_ms));
                         break;
                     }

@@ -194,7 +194,15 @@ impl WarmByokClient {
             }
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
             ProviderKind::FreebuffByok => crate::freebuff::send(byok, &req, &empty).await?,
-            ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
+            ProviderKind::GeminiByok => {
+                let (raw, thoughts) = self.send_gemini(byok, &req, &empty, None).await?;
+                if crate::gemini_live::uses_live(model, &byok.gemini_base_url) {
+                    match crate::extract_decision(&raw)? {
+                        crate::AgentDecision::Done { summary, .. } => (summary, thoughts),
+                        _ => return Err(anyhow!("Gemini Live sidecar returned actions instead of a summary")),
+                    }
+                } else { (raw, thoughts) }
+            },
             _ => return Err(anyhow!("not a BYOK provider")),
         };
         Ok(raw_text.trim().to_string())
@@ -430,6 +438,9 @@ impl WarmByokClient {
         let key = byok.gemini_api_key.trim();
         if key.is_empty() {
             return Err(anyhow!("Gemini API key is empty — set it in Settings"));
+        }
+        if crate::gemini_live::uses_live(&req.model, &byok.gemini_base_url) {
+            return crate::gemini_live::send(&byok.gemini_base_url, key, req, history, delta_tx).await;
         }
         let base = if byok.gemini_base_url.trim().is_empty() {
             "https://generativelanguage.googleapis.com"

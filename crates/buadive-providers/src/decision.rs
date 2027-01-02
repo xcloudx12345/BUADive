@@ -50,6 +50,14 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         }
     }
 
+    // DeepSeek-compatible gateways can return DSML instead of the requested JSON.
+    // Validate its complete envelope atomically. Never salvage JSON from an invalid
+    // parameter, a truncated batch or a quoted example in surrounding prose.
+    if crate::dsml::contains_markup(unfenced) {
+        let val = crate::dsml::parse(unfenced)?;
+        return parse_decision_value(&val).ok_or_else(|| anyhow!("DSML did not contain a decision"));
+    }
+
     // 2. Scan fenced code blocks from the end
     let mut fence_candidates = Vec::new();
     let mut rest = trimmed;
@@ -196,6 +204,10 @@ fn strip_outer_fence(s: &str) -> &str {
         let after = after
             .strip_prefix("json")
             .or_else(|| after.strip_prefix("JSON"))
+            .or_else(|| after.strip_prefix("xml"))
+            .or_else(|| after.strip_prefix("XML"))
+            .or_else(|| after.strip_prefix("dsml"))
+            .or_else(|| after.strip_prefix("DSML"))
             .unwrap_or(after);
         let after = after.trim_start_matches(['\r', '\n', ' ']);
         if let Some(inner) = after.strip_suffix("```") {

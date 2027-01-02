@@ -897,6 +897,15 @@ impl CompanionState {
         let path = model.installed_path();
         self.speech_installed = path.is_some();
         if let Some(path) = path {
+            if model.is_gipformer() {
+                if let Some(dir) = std::path::Path::new(&path).parent() {
+                    crate::install::configure(&mut self.cfg_snapshot.voice, dir, model);
+                }
+            } else if self.cfg_snapshot.voice.transcribe_dll_path.ends_with("sherpa-onnx-c-api.dll") {
+                if let Ok(dir) = crate::install::folder() {
+                    crate::install::configure(&mut self.cfg_snapshot.voice, &dir, model);
+                }
+            }
             self.cfg_snapshot.voice.stt_model_path = path;
             self.activate_speech_model(false);
         }
@@ -924,7 +933,8 @@ impl CompanionState {
         let vad_path = std::path::Path::new(&self.cfg_snapshot.voice.vad_model_path);
         let dll_supports_cohere2 = self.cfg_snapshot.voice.transcribe_dll_path.contains("voice-0.6")
             || self.voice_ui.backend_label.contains("0.6.");
-        let runtime_ready = dll_path.is_file()
+        let runtime_ready = dll_path.file_name().is_some_and(|n| n == buadive_core::paths::TRANSCRIBE_LIB)
+            && dll_path.is_file()
             && vad_path.is_file()
             && ((model != SpeechModel::Cohere2Nano && !model.vietnamese_enhanced()) || dll_supports_cohere2);
         #[cfg(windows)]
@@ -932,7 +942,14 @@ impl CompanionState {
         self.installing = Some(crate::install::DownloadProgress::phase("Preparing", "Speech runtime"));
         self.setup_error = None;
         deps.runtime.spawn(async move {
-            let result = if runtime_ready && model.vietnamese_enhanced() {
+            let result = if model.is_gipformer() {
+                #[cfg(windows)]
+                { crate::install::gipformer::download(|p| {
+                    handle.update(move |s, _| s.installing = Some(p));
+                }).await.map(|dir| (Some(dir), None)) }
+                #[cfg(not(windows))]
+                { unreachable!() }
+            } else if runtime_ready && model.vietnamese_enhanced() {
                 #[cfg(windows)]
                 { async {
                     let dir = crate::install::models_folder()?;
@@ -2086,7 +2103,10 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if open_req { pulse_handle.open(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     let pulse_voice = pulse_deps.companion_voice();
-                    let next = (pulse_voice.ready, pulse_voice.listening, pulse_voice.monitoring, pulse_voice.last_error.clone());
+                    // The status text and load count too: a reload can end in the same state it started in,
+                    // and leaving either out left the UI on "Checking speech files…" (#97).
+                    let next = (pulse_voice.ready, pulse_voice.listening, pulse_voice.monitoring, pulse_voice.last_error.clone(),
+                        pulse_voice.backend_label.clone(), pulse_voice.revision);
                     let voice_changed = voice_state.as_ref() != Some(&next);
                     if voice_changed { crate::notch::wake(); }
                     voice_state = Some(next);

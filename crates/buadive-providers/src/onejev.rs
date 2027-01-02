@@ -464,6 +464,7 @@ impl OneJevClient {
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to spawn {} for OneJev-0.8B", exe.display()))?;
+        buadive_core::process::kill_with_this_process(&child);
         *guard = Some(RunningOneJevServer {
             child,
             port,

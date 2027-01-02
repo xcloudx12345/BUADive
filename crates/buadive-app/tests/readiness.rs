@@ -33,15 +33,21 @@ fn unavailable_model_blocks_local_launch_before_tool_dispatch() {
             .output()
             .unwrap();
         let trace = String::from_utf8_lossy(&output.stdout);
-        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "expected CLI failure, got {}\nstdout:\n{trace}\nstderr:\n{stderr}",
+            output.status
+        );
         assert!(
             trace.contains("Model unavailable"),
-            "expected a failed preflight"
+            "expected a failed preflight, got {}\nstdout:\n{trace}\nstderr:\n{stderr}",
+            output.status
         );
         assert!(
             trace.contains(expected),
             "expected {expected}, got {}",
-            String::from_utf8_lossy(&output.stderr)
+            stderr
         );
         assert!(!trace.contains("(ToolCall)"));
     }
