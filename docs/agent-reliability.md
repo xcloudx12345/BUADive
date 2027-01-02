@@ -154,6 +154,61 @@ Mức công sức chỉ là tương đối. Chưa có ước lượng giờ đá
 
 Bốn mục đầu là ứng viên xử lý nhanh. Native tools, hover và vòng đời model cần test tích hợp riêng. Tự học đi sau bằng chứng hoàn thành đáng tin cậy.
 
+### Bổ sung đánh giá khả năng sửa ngày 02/01/2027
+
+Phần bổ sung trả lời câu hỏi những mục nào có thể sửa và nên kiểm chứng ra sao. Đánh giá dựa trên tài liệu bàn giao ở mốc `0ed8cab` và trao đổi tiếp theo. Trong lần xuất bản này chưa tái hiện trace, rà soát lại toàn bộ mã nguồn hoặc đo RAM. Các tiêu chí dưới đây là đề xuất cho đợt triển khai sau. Chưa có bản sửa hay kết quả kiểm thử mới đi kèm.
+
+#### Nhóm đầu có phạm vi rõ ràng
+
+**1. Chẩn đoán lỗi provider**
+
+- Giữ nguyên nhân gốc sau khi lọc bí mật để người dùng và trace có thể phân biệt lỗi kết nối, HTTP/quota, model không hợp lệ, lỗi giao thức và plan không hợp lệ. Giữ lỗi chưa nhận diện được ở nhóm chưa xác định.
+- Fixture đề xuất bao gồm timeout, ngắt kết nối, từ chối truy cập, hết quota, endpoint báo model không tồn tại và arguments hỏng. Thông báo mơ hồ cần giữ trạng thái chưa xác định cùng nguyên nhân gốc.
+- Kiểm tra cả lỗi hiển thị, chuỗi nguyên nhân và trace để API key, Authorization header hoặc dữ liệu nhạy cảm trong request không bị ghi ra ngoài.
+
+**2. Metrics theo từng yêu cầu**
+
+- Gắn ID riêng từ lúc nhận yêu cầu đến kết quả cuối. Giữ liên kết với trace hội thoại và ghi số lần gọi provider, retry cùng thời gian provider, parse, executor và quan sát.
+- Dùng fixture có ít nhất hai yêu cầu trong cùng hội thoại, một lượt retry và một lượt hủy. Đối chiếu từng yêu cầu với các event thực tế để tránh cộng dồn thời gian hoặc số lần gọi sang yêu cầu tiếp theo.
+- Kiểm tra tổng thời gian bằng đồng hồ đơn điệu. Nếu các pha chạy chồng nhau, số liệu cần thể hiện phần chồng lấn và tránh cộng thời gian thành phần thành tổng độ trễ giả.
+
+**3. Hoàn thành khi trạng thái đích đã đạt**
+
+- Biểu diễn riêng yêu cầu đặt trạng thái như dừng hoặc phát và yêu cầu toggle. Khi đã quan sát trạng thái đích, kết thúc mà không gửi thêm phím hoặc click làm đảo trạng thái.
+- Regression đề xuất gồm video đang dừng với nhãn `Phát (k)`, video đang phát với nhãn `Tạm dừng (k)`, nhãn Play/Pause tiếng Anh và control chưa rõ trạng thái. Kiểm chứng cách hiểu nhãn trên fixture trước khi thử Windows thật.
+- Khi dispatch đã gửi nhưng kết quả chưa rõ, quan sát lại trước khi retry toggle. Test mất focus, control cũ, hủy tác vụ và bảo đảm yêu cầu dừng không làm video phát lại.
+
+**4. Chuẩn hóa tiếng Việt dùng chung**
+
+- Dùng chung cách chuẩn hóa cho phân loại ý định, local reflex và xác minh hoàn thành. Giữ câu gốc để phản hồi và chẩn đoán.
+- Fixture đề xuất bao gồm chữ hoa/thường, Unicode dựng sẵn và tổ hợp, khoảng trắng thừa, biến thể có dấu/không dấu đã hỗ trợ và nhãn giao diện Anh/Việt. Thêm các cặp ý định đối nghịch cùng câu phủ định như `đừng phát video`.
+- Kiểm tra số và đơn vị như `50%` vẫn được giữ đúng. Chuẩn hóa không được làm các lệnh khác nghĩa cùng kích hoạt một hành động.
+
+#### Nhóm tiếp theo cần tích hợp trên Windows
+
+**5. Native tool calling**
+
+Phần adapter và parser có thể kiểm tra bằng fixture. Khả năng endpoint/model chấp nhận tools cần kiểm chứng riêng. Fallback phụ thuộc bằng chứng endpoint không hỗ trợ tools hoặc cấu hình tương thích rõ ràng. Lỗi mạng, quota, stream bị cắt hoặc arguments hỏng phải giữ đúng nguyên nhân.
+
+Tiêu chí nghiệm thu đề xuất bao gồm request khai báo đúng tool, JSON/SSE được gom đủ, schema được xác thực trước dispatch và toàn bộ batch bị chặn nếu có lời gọi không hợp lệ. Kiểm tra cache khả năng hỗ trợ được tách theo endpoint/model và có giới hạn. Bổ sung trường hợp text-only, nhiều tool call và hủy giữa stream.
+
+**6. Hover trọn vòng**
+
+Fixture có thể kiểm tra thứ tự reveal, tra lại control, thao tác và quan sát. Trên Windows thật cần kiểm tra control chỉ hiện khi hover, control đổi sau reveal, cửa sổ mất focus và con trỏ do người dùng di chuyển. Vòng thao tác có thời hạn, tôn trọng hủy và nhường quyền khi người dùng can thiệp. Tránh giữ con trỏ trong thời gian chờ cloud. Chỉ dùng `RangeValuePattern` sau khi xác nhận control hiện tại hỗ trợ.
+
+**7. Vòng đời model và RAM**
+
+Đo trước khi quyết định chính sách unload. Bộ đếm hoạt động hoặc lease cần bao phủ request đang load và inference. Test tranh chấp request mới với timer unload, hủy inference, load thất bại và tải lại. Đối chiếu log trạng thái model với working set, private memory và độ trễ tải lại trên Windows. Giữ nguyên lựa chọn model và always-listening của người dùng trong quá trình đánh giá. Chưa có số liệu để cam kết mức giảm RAM hoặc tăng tốc.
+
+#### Phụ thuộc và thứ tự triển khai đề xuất
+
+- Bắt đầu bằng mục 1–4 để có chẩn đoán và metrics rõ ràng, đồng thời giảm lỗi hiểu ý định và đảo trạng thái. Đây là đề xuất ưu tiên. Người dùng chưa yêu cầu triển khai các mục này trong lần xuất bản tài liệu.
+- Tiếp theo xử lý native tools và hover với regression riêng cho từng lớp. Dùng metrics theo yêu cầu để so sánh số lượt cloud và độ trễ trên cùng kịch bản Windows. Tác vụ đơn giản có thể đi qua local reflex hoặc Dive Vision khi khả năng và độ tin cậy cho phép, vẫn giữ xác minh trạng thái và quyền thực thi.
+- Đánh giá lifecycle model bằng số đo trước/sau và độ trễ tải lại. Có thể kiểm tra độc lập với native tools và hover, nhưng cần đủ bằng chứng về request đang hoạt động trước khi tự unload.
+- Hạng mục ưu tiên 8 về bộ nhớ quy trình phụ thuộc postcondition đáng tin cậy. Chỉ mở rộng sau khi kiểm chứng được mục tiêu thật sự hoàn thành, scope đúng, dữ liệu nhạy cảm được loại bỏ và quyền thực thi được giữ nguyên.
+
+Đợt xuất bản ngày 02/01/2027 chỉ bổ sung phân tích vào nhánh PR #3. Đợt này không đưa mã nháp ở mục 8 lên remote, merge, phát hành stable, đổi thiết lập hoặc dừng ứng dụng.
+
 ## 8. Mã nháp chưa xuất bản tại máy cũ
 
 **Bảng dưới chỉ là thông tin bàn giao. Mã nháp không nằm trong commit tài liệu. Chưa compile, build hoặc chạy test cho các thay đổi này.**
